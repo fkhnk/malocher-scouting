@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -110,6 +111,7 @@ def main():
     ap.add_argument("--modes", default="schema,plain")
     ap.add_argument("--reports", type=int, default=0, help="Anzahl KI-Berichte zur manuellen Prüfung")
     ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--pause", type=float, default=4.0, help="Sekunden zwischen API-Aufrufen (Rate-Limit)")
     ap.add_argument("--model", default=os.environ.get("GEMINI_MODEL", core.DEFAULT_MODEL),
                     help="Bevorzugtes Gemini-Modell (Fallbacks siehe scout_core)")
     ap.add_argument("--data", default=str(ROOT / "FC26_20250921.csv"))
@@ -137,14 +139,26 @@ def main():
                     res = {"query": core.ScoutQuery.model_validate(case["gold"]), "valid": True,
                            "raw": json.dumps(case["gold"]), "error": None, "model": "gold", "latency_s": 0}
                 else:
-                    res = core.extract_query(client, case["query"], use_schema=(mode == "schema"),
-                                             models=core.models_for(args.model))
+                    # Nur das gewählte Modell (kein Fallback), damit die Messung ein Modell betrifft.
+                    # API-Fehler (Quota 429, Überlast 503) werden mit Pause wiederholt und getrennt
+                    # von Schema-Fehlern gezählt.
+                    for attempt in range(6):
+                        time.sleep(args.pause)
+                        res = core.extract_query(client, case["query"], use_schema=(mode == "schema"),
+                                                 models=[args.model])
+                        if res["raw"] is not None:
+                            break
+                        time.sleep(10 * (attempt + 1))
                 pred = res["query"].model_dump(exclude_none=True) if res["valid"] else {}
+                api_error = res["raw"] is None
                 rows.append({"mode": mode, "run": run, "id": case["id"], "query": case["query"],
-                             "valid": res["valid"], "model": res["model"], "latency_s": res["latency_s"],
+                             "api_error": api_error, "valid": res["valid"], "model": res["model"], "latency_s": res["latency_s"],
                              "raw": res["raw"], "error": res["error"],
                              "pred": json.dumps(pred, ensure_ascii=False),
                              "gold": json.dumps(case["gold"], ensure_ascii=False)})
+                if api_error:
+                    print(f"[{mode} {run}] #{case['id']:>2} API-Fehler: {(res['error'] or '')[:80]}", flush=True)
+                    continue
                 for f, (tp, fp, fn) in field_counts(pred, case["gold"], df).items():
                     field_rows.append({"mode": mode, "run": run, "id": case["id"], "field": f,
                                        "tp": tp, "fp": fp, "fn": fn})
@@ -163,15 +177,17 @@ def main():
     agg[["precision", "recall", "f1"]] = agg.apply(lambda r: pd.Series(prf(r.tp, r.fp, r.fn)), axis=1)
     micro = fields.groupby("mode")[["tp", "fp", "fn"]].sum().reset_index()
     micro[["precision", "recall", "f1"]] = micro.apply(lambda r: pd.Series(prf(r.tp, r.fp, r.fn)), axis=1)
-    validity = runs.groupby("mode").agg(valid_rate=("valid", "mean"), latency_mean_s=("latency_s", "mean"),
-                                        n=("valid", "size")).reset_index()
+    ok = runs[~runs["api_error"]]
+    validity = ok.groupby("mode").agg(valid_rate=("valid", "mean"), latency_median_s=("latency_s", "median"),
+                                      n=("valid", "size")).reset_index()
+    validity = validity.merge(runs.groupby("mode")["api_error"].sum().rename("api_errors").reset_index(), on="mode")
     # Konsistenz: Anteil der Anfragen mit identischer Ausgabe über alle Läufe
-    consist = (runs.groupby(["mode", "id"])["pred"].nunique() == 1).groupby("mode").mean().rename("consistency")
+    consist = (ok.groupby(["mode", "id"])["pred"].nunique() == 1).groupby("mode").mean().rename("consistency")
     agg.to_csv(outdir / "metrics_per_field.csv", index=False)
 
     with open(outdir / "summary.md", "w", encoding="utf-8") as fh:
         fh.write("# Evaluation Malocher Scout\n\n")
-        fh.write(f"Testfälle: {len(cases)}, Läufe je Modus: {args.runs}\n\n")
+        fh.write(f"Testfälle: {len(cases)}, Läufe je Modus: {args.runs}, Modell: {args.model}\n\n")
         fh.write("## Schema-Validität und Latenz\n\n" + validity.merge(consist, on="mode", how="left").to_markdown(index=False) + "\n\n")
         fh.write("## Extraktion gesamt (micro)\n\n" + micro.round(3).to_markdown(index=False) + "\n\n")
         fh.write("## Extraktion je Feld\n\n" + agg.round(3).to_markdown(index=False) + "\n\n")
@@ -197,7 +213,13 @@ def main():
             prompt = (f'Du bist Chef-Scout. Anfrage: "{case["query"]}"\nDaten der Top-Kandidaten:\n'
                       f"{top[cols].to_string(index=False)}\nSchreibe einen kurzen, sachlichen Scouting-Bericht. "
                       "Verwende ausschließlich die Zahlen aus der Tabelle.")
-            text, _ = core.generate_text(client, prompt, core.models_for(args.model))
+            text = None
+            for attempt in range(6):
+                time.sleep(args.pause)
+                text, _ = core.generate_text(client, prompt, [args.model])
+                if text:
+                    break
+                time.sleep(10 * (attempt + 1))
             (rep_dir / f"bericht_{case['id']:02d}.md").write_text(
                 f"# Fall {case['id']}\n\n## Daten\n\n```\n{top[cols].to_string(index=False)}\n```\n\n"
                 f"## Bericht\n\n{text}\n\n## Prüfung (manuell)\n\n- Aussagen gesamt:\n- davon durch Daten belegt:\n"
