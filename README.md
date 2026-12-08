@@ -5,7 +5,8 @@ Prototyp für das Modul *AI Business Intelligence* (FOM, Master Business Consult
 Ein Scout beschreibt in Alltagssprache, welchen Spieler er sucht. Gemini übersetzt die Anfrage in
 Suchparameter, die gegen ein Pydantic-Schema validiert werden. Die Bewertung erfolgt deterministisch
 mit Pandas/NumPy: Filter, Tactical Fit, Cosine Similarity zum SOLL-Profil bzw. Referenzspieler,
-Perzentil-Badges und Radar-Charts. Ein KI-Bericht fasst die Ergebnisse zusammen.
+Perzentil-Badges und Radar-Charts. Ein KI-Bericht fasst die Ergebnisse zusammen. Im Chat können Fragen getippt oder
+eingesprochen werden (Transkription durch Gemini); Antworten nutzen Spieler- und Kaderdaten.
 
 **Datenbasis:** EA SPORTS FC 26 Spielerdaten (`FC26_20250921.csv`, 18.405 Spieler). Spiel-Ratings,
 keine realen Event- oder Trackingdaten.
@@ -23,7 +24,9 @@ keine realen Event- oder Trackingdaten.
 
 ```bash
 pip install -r requirements.txt
-# .streamlit/secrets.toml: GEMINI_API_KEY = "..."
+# .streamlit/secrets.toml:
+#   GEMINI_API_KEY = "..."
+#   GEMINI_MODEL = "gemini-4-hydrogen"   # optional; Fallbacks: gemini-3.8-flash, gemini-3.5-flash-lite
 streamlit run app.py
 ```
 
@@ -34,4 +37,4 @@ export GEMINI_API_KEY=...        # Windows PowerShell: $env:GEMINI_API_KEY="..."
 python evaluation/evaluate.py --runs 3 --reports 10
 ```
 
-Ergebnisse in `evaluation/results/`.
+Ergebnisse in `evaluation/results/`. Modell wählbar mit `--model`.

@@ -27,12 +27,20 @@ from sklearn.metrics.pairwise import cosine_similarity
 # ---------------------------------------------------------------------------
 # Konstanten
 # ---------------------------------------------------------------------------
-# Stand 12/2026 laut https://ai.google.dev/gemini-api/docs/models
+# Stand 12/2026 (https://ai.google.dev/gemini-api/docs/models). Das erste Modell
+# kann über das Secret GEMINI_MODEL überschrieben werden (siehe models_for()).
+DEFAULT_MODEL = "gemini-4-hydrogen"
 FALLBACK_MODELS = [
+    "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
 ]
+
+
+def models_for(preferred: Optional[str] = None) -> List[str]:
+    """Bevorzugtes Modell zuerst, danach die Fallbacks ohne Duplikate."""
+    order = [preferred] if preferred else []
+    return order + [m for m in FALLBACK_MODELS if m not in order]
 
 SKILL_COLUMNS = ["pace", "shooting", "passing", "dribbling", "defending", "physic"]
 
@@ -230,7 +238,7 @@ def extract_query(client, query: str, use_schema: bool = True, models=None) -> d
     return result
 
 
-def generate_text(client, prompt: str, models=None) -> tuple[Optional[str], Optional[str]]:
+def generate_text(client, prompt, models=None) -> tuple[Optional[str], Optional[str]]:
     models = models or FALLBACK_MODELS
     last_error = None
     for model in models:
@@ -241,6 +249,96 @@ def generate_text(client, prompt: str, models=None) -> tuple[Optional[str], Opti
         except Exception as exc:
             last_error = str(exc)
     return None, last_error
+
+
+def stream_text(client, prompt, models=None):
+    """Generator für Streaming-Ausgabe; wechselt bei Fehlern vor dem ersten Token zum nächsten Modell."""
+    models = models or FALLBACK_MODELS
+    last_error = None
+    for model in models:
+        try:
+            started = False
+            for chunk in client.models.generate_content_stream(model=model, contents=prompt):
+                if getattr(chunk, "text", None):
+                    started = True
+                    yield chunk.text
+            if started:
+                return
+        except Exception as exc:
+            if started:
+                yield f"\n\n(Verbindung abgebrochen: {exc})"
+                return
+            last_error = str(exc)
+    yield f"KI nicht erreichbar: {last_error}"
+
+
+def transcribe(client, audio_bytes: bytes, mime_type: str = "audio/wav", models=None):
+    """Sprachaufnahme -> Text (deutsche Transkription durch Gemini)."""
+    from google.genai import types
+    contents = [types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                "Transkribiere diese deutsche Sprachaufnahme wörtlich. Gib nur den Text zurück."]
+    text, err = generate_text(client, contents, models)
+    return (text or "").strip(), err
+
+
+CLUB_ALIASES = {
+    "bvb": "Borussia Dortmund", "s04": "FC Schalke 04", "schalke": "FC Schalke 04",
+    "hsv": "Hamburger SV", "fcb": "FC Bayern München", "bayern": "FC Bayern München",
+    "gladbach": "Borussia Mönchengladbach", "union berlin": "1. FC Union Berlin",
+    "effzeh": "1. FC Köln", "fc köln": "1. FC Köln", "bochum": "VfL Bochum 1848",
+}
+
+
+def find_clubs(df: pd.DataFrame, text: str, max_hits: int = 2) -> List[str]:
+    """
+    Erkennt Vereinsnamen in einer Frage. Reihenfolge: Alias (BVB, S04, ...),
+    voller Vereinsname, dann Vereine mit den meisten markanten Namensteilen.
+    """
+    t = _plain(text)
+    clubs = set(df["club_name"].dropna().unique())
+    found = []
+    for alias, club in CLUB_ALIASES.items():
+        if re.search(rf"\b{re.escape(_plain(alias))}\b", t) and club in clubs and club not in found:
+            found.append(club)
+    generic = {"fc", "sv", "vfl", "vfb", "tsg", "sc", "fsv", "bsc", "club", "city", "united", "real",
+               "sporting", "athletic", "borussia", "eintracht", "afc", "cf", "ac", "as", "ss", "union",
+               "deportivo", "atletico", "olympique", "racing", "sport", "football"}
+    scored = []
+    for c in clubs:
+        if c in found:
+            continue
+        pc = _plain(c)
+        if re.search(rf"\b{re.escape(pc)}\b", t):
+            scored.append((100, len(pc), c))
+            continue
+        toks = [tok for tok in pc.split() if len(tok) >= 4 and tok not in generic and not tok.isdigit()]
+        n = sum(1 for tok in toks if re.search(rf"\b{re.escape(tok)}\b", t))
+        if n:
+            scored.append((n, len(pc), c))
+    scored.sort(reverse=True)
+    if scored:
+        best = scored[0][0]
+        found += [c for sc, _, c in scored if sc == best]
+    return found[:max_hits]
+
+
+def club_context(df: pd.DataFrame, club: str, positions: Optional[List[str]] = None) -> str:
+    """Kaderdaten eines Vereins als Kontext für die KI (nur Daten aus dem Datensatz)."""
+    squad = df[df["club_name"] == club]
+    if squad.empty:
+        return f"Keine Daten zu {club}."
+    lines = [f"Verein {club} ({squad['league_name'].iloc[0]}): {len(squad)} Spieler, "
+             f"Ø OVR {squad['overall'].mean():.1f}, Ø Alter {squad['age'].mean():.1f}, "
+             f"Ø Marktwert {squad['value_eur'].mean() / 1e6:.1f} Mio. €, "
+             f"Ø Malocher-Index {squad['malocher_index'].mean():.1f}"]
+    pos = positions or []
+    rel = squad[squad["pos_list"].apply(lambda ps: bool(set(pos) & set(ps)))] if pos else squad
+    rel = rel.sort_values("overall", ascending=False).head(6)
+    lines.append("Kaderspieler" + (f" auf Position {', '.join(pos)}" if pos else " (Top 6 nach OVR)") + ":")
+    for _, r in rel.iterrows():
+        lines.append(f"- {r['long_name']} ({r['player_positions']}, {int(r['age'])} J., OVR {int(r['overall'])}, "
+                     f"Wert {r['value_eur'] / 1e6:.1f} Mio. €)")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

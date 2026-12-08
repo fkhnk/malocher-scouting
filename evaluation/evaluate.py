@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--modes", default="schema,plain")
     ap.add_argument("--reports", type=int, default=0, help="Anzahl KI-Berichte zur manuellen Prüfung")
     ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--model", default=os.environ.get("GEMINI_MODEL", core.DEFAULT_MODEL),
+                    help="Bevorzugtes Gemini-Modell (Fallbacks siehe scout_core)")
     ap.add_argument("--data", default=str(ROOT / "FC26_20250921.csv"))
     args = ap.parse_args()
 
@@ -135,7 +137,8 @@ def main():
                     res = {"query": core.ScoutQuery.model_validate(case["gold"]), "valid": True,
                            "raw": json.dumps(case["gold"]), "error": None, "model": "gold", "latency_s": 0}
                 else:
-                    res = core.extract_query(client, case["query"], use_schema=(mode == "schema"))
+                    res = core.extract_query(client, case["query"], use_schema=(mode == "schema"),
+                                             models=core.models_for(args.model))
                 pred = res["query"].model_dump(exclude_none=True) if res["valid"] else {}
                 rows.append({"mode": mode, "run": run, "id": case["id"], "query": case["query"],
                              "valid": res["valid"], "model": res["model"], "latency_s": res["latency_s"],
@@ -194,7 +197,7 @@ def main():
             prompt = (f'Du bist Chef-Scout. Anfrage: "{case["query"]}"\nDaten der Top-Kandidaten:\n'
                       f"{top[cols].to_string(index=False)}\nSchreibe einen kurzen, sachlichen Scouting-Bericht. "
                       "Verwende ausschließlich die Zahlen aus der Tabelle.")
-            text, _ = core.generate_text(client, prompt)
+            text, _ = core.generate_text(client, prompt, core.models_for(args.model))
             (rep_dir / f"bericht_{case['id']:02d}.md").write_text(
                 f"# Fall {case['id']}\n\n## Daten\n\n```\n{top[cols].to_string(index=False)}\n```\n\n"
                 f"## Bericht\n\n{text}\n\n## Prüfung (manuell)\n\n- Aussagen gesamt:\n- davon durch Daten belegt:\n"
