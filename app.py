@@ -1,18 +1,20 @@
 """
-Malocher Scouting – Streamlit-App (v10)
+Malocher Scouting – Streamlit-App (v11)
 
 Freitext-Scouting-Anfrage -> Gemini (strukturierte Ausgabe, Pydantic-validiert)
 -> deterministische Analyse (Pandas/NumPy, Cosine Similarity) -> Dashboard.
-Kernlogik: scout_core.py
+Kernlogik: scout_core.py | Evaluation: evaluation/ | Validierung: validation/
 
 Secrets (Streamlit -> Settings -> Secrets):
     GEMINI_API_KEY = "..."
-    GEMINI_MODEL = "gemini-4-hydrogen"   # optional, sonst Standard aus scout_core
+    GEMINI_MODEL = "gemini-4-hydrogen"   # optional
 """
 
 import io
+import html
 import re
 from datetime import datetime
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
@@ -28,49 +30,64 @@ import scout_core as core
 
 st.set_page_config(page_title="Malocher Scouting", layout="wide", page_icon="⚒️")
 
+st.markdown("""
+<style>
+.block-container {padding-top: 2rem; max-width: 1300px;}
+h1, h2, h3 {color: #0B2E55; letter-spacing: -0.01em;}
+.ms-hero {background: linear-gradient(120deg, #0B2E55 0%, #0B4F8A 100%); color: #fff;
+          padding: 1.3rem 1.6rem; border-radius: 0.8rem; margin-bottom: 1rem;}
+.ms-hero h1 {color: #fff; margin: 0; font-size: 1.9rem;}
+.ms-hero p {color: #D6E4F5; margin: 0.35rem 0 0 0; font-size: 0.95rem;}
+.ms-card-name {font-weight: 700; font-size: 1.05rem; color: #0B2E55; margin-bottom: 0.1rem;}
+.ms-stats {display: grid; grid-template-columns: 1fr 1fr; gap: 0.45rem 0.6rem; margin: 0.2rem 0 0.6rem;}
+.ms-stat-l {font-size: 0.74rem; color: #64748B; white-space: nowrap; cursor: help;}
+.ms-q {display: inline-block; width: 0.95rem; height: 0.95rem; line-height: 0.95rem; text-align: center;
+        border: 1px solid #94A3B8; border-radius: 50%; font-size: 0.62rem; color: #64748B;}
+.ms-stat-v {font-size: 1.25rem; font-weight: 650; color: #0B2E55; line-height: 1.3;}
+.ms-card-sub {color: #64748B; font-size: 0.82rem; margin-bottom: 0.5rem;}
+.ms-rank {display: inline-block; background: #0B4F8A; color: #fff; border-radius: 999px;
+          padding: 0 0.55rem; font-size: 0.78rem; margin-right: 0.35rem;}
+.ms-badge {display: inline-block; background: #E8EEF6; color: #0B2E55; border-radius: 999px;
+           padding: 0.1rem 0.6rem; font-size: 0.78rem; margin: 0 0.3rem 0.3rem 0;}
+.ms-warn {background: #FEF3C7; color: #92400E;}
+</style>
+""", unsafe_allow_html=True)
+
 # ---------------------------------------------------------
-# Glossar: Erklärungen für alle Abkürzungen (Tooltips + Übersicht)
+# Glossar
 # ---------------------------------------------------------
 GLOSSARY = {
-    "OVR": "Overall Rating: aktuelle Gesamtstärke des Spielers laut EA SPORTS FC 26 (0-99).",
+    "OVR": "Overall Rating: aktuelle Gesamtstärke laut EA SPORTS FC 26 (0-99).",
     "POT": "Potential: erwartete maximale Gesamtstärke laut EA SPORTS FC 26 (0-99).",
-    "ROI": "Return on Investment: Entwicklungspotenzial (POT minus OVR) je Million Euro Marktwert. "
-           "Höher = mehr Entwicklung pro investiertem Euro.",
-    "Profil-Ähnlichkeit": "Cosine Similarity zwischen dem Skill-Profil des Spielers und dem SOLL-Profil "
-                          "(bzw. dem Referenzspieler), berechnet auf standardisierten Werten. 100 % = gleiche Profilform.",
-    "Tactical Fit": "Gewichteter Mittelwert der sechs Hauptattribute nach dem erkannten Taktik-Fokus (0-100).",
+    "ROI": "Return on Investment: Entwicklungspotenzial (POT minus OVR) je Million Euro Marktwert.",
+    "Profil-Ähnlichkeit": "Cosine Similarity zwischen Skill-Profil des Spielers und SOLL-Profil bzw. "
+                          "Referenzspieler, auf standardisierten Werten. 100 % = gleiche Profilform.",
+    "Tactical Fit": "Gewichteter Mittelwert der sechs Hauptattribute nach dem Taktik-Fokus (0-100).",
     "Malocher-Index": "Arbeits- und Zweikampfindex aus EA-FC-Attributen: Ausdauer 30 %, Aggressivität 20 %, "
                       "Tackling 20 %, Antizipation 15 %, Stärke 15 % (0-100).",
-    "Scouting Score": "Gesamtwertung für das Ranking: 30 % Profil-Ähnlichkeit, 30 % Tactical Fit, "
-                      "20 % Potenzial, 10 % ROI, 10 % OVR (mit Referenzspieler 50 % Ähnlichkeit).",
+    "Scouting Score": "Gesamtwertung: 30 % Profil-Ähnlichkeit, 30 % Tactical Fit, 20 % Potenzial, "
+                      "10 % ROI, 10 % OVR (mit Referenzspieler 50 % Ähnlichkeit).",
     "SOLL-Profil": "Wunschprofil, abgeleitet aus dem Taktik-Fokus der Anfrage.",
-    "IST-Profil": "Tatsächliche Attribute des Spielers.",
-    "Perzentil": "Top X % = der Spieler ist besser als (100 - X) % der Vergleichsgruppe.",
-    "Toleranz-Treffer": "Spieler liegt knapp über Budget oder Höchstalter und wurde wegen der Toleranz "
-                        "mit Abschlag aufgenommen.",
+    "Perzentil": "Top X % = besser als (100 - X) % der Vergleichsgruppe.",
+    "Toleranz-Treffer": "Knapp über Budget oder Höchstalter, wegen der Toleranz mit Abschlag aufgenommen.",
 }
 POSITIONS = {
-    "GK": "Torwart", "CB": "Innenverteidiger (IV)", "LB": "Linksverteidiger (LV)", "RB": "Rechtsverteidiger (RV)",
-    "LWB": "linker Schienenspieler", "RWB": "rechter Schienenspieler", "CDM": "defensives Mittelfeld (Sechser)",
-    "CM": "zentrales Mittelfeld (Achter)", "CAM": "offensives Mittelfeld (Zehner)", "LM": "linkes Mittelfeld",
-    "RM": "rechtes Mittelfeld", "LW": "Linksaußen", "RW": "Rechtsaußen", "CF": "hängende Spitze",
-    "ST": "Mittelstürmer",
+    "GK": "Torwart", "CB": "Innenverteidiger", "LB": "Linksverteidiger", "RB": "Rechtsverteidiger",
+    "LWB": "linker Schienenspieler", "RWB": "rechter Schienenspieler", "CDM": "Sechser",
+    "CM": "Achter", "CAM": "Zehner", "LM": "linkes Mittelfeld", "RM": "rechtes Mittelfeld",
+    "LW": "Linksaußen", "RW": "Rechtsaußen", "CF": "hängende Spitze", "ST": "Mittelstürmer",
 }
 POS_HELP = "Positionscodes: " + "; ".join(f"{k} = {v}" for k, v in POSITIONS.items())
-SKILL_HELP = "Hauptattribute (0-99): Tempo, Schuss, Passen, Dribbling, Defensive, Physis."
 
-st.title("⚒️ Malocher Scouting")
 st.markdown(
-    "LLM-gestützte Spielersuche: **Gemini** übersetzt die Anfrage in validierte Suchparameter, "
-    "die Bewertung erfolgt deterministisch über **Cosine Similarity, Tactical Fit und Kennzahlen**."
-)
-st.caption(
-    "Datenbasis: EA SPORTS FC 26 Spielerdaten (Stand 21.09.2025, 18.405 Spieler). "
-    "Es handelt sich um Spiel-Ratings, nicht um reale Leistungs- oder Trackingdaten."
+    '<div class="ms-hero"><h1>⚒️ Malocher Scouting</h1>'
+    "<p>Scouting-Anfragen in Alltagssprache. Gemini übersetzt sie in geprüfte Suchparameter, "
+    "die Bewertung erfolgt nachvollziehbar und reproduzierbar in Python.</p></div>",
+    unsafe_allow_html=True,
 )
 
 # ---------------------------------------------------------
-# API & Modell
+# API, Daten, Caches
 # ---------------------------------------------------------
 GEMINI_API_KEY = st.secrets.get("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
@@ -93,7 +110,7 @@ for key, default in {
     st.session_state.setdefault(key, default)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner="Spielerdaten werden geladen ...")
 def load():
     return core.load_data("FC26_20250921.csv")
 
@@ -107,31 +124,28 @@ except Exception as e:
 
 @st.cache_data(show_spinner=False)
 def name_index(_df):
-    return dict(zip(_df["player_id"], _df["long_name"])), _df["long_name"].map(core._plain)
+    leagues = _df["league_name"].value_counts()
+    return (dict(zip(_df["player_id"], _df["long_name"])), _df["long_name"].map(core._plain),
+            leagues.index.tolist())
 
 
-name_by_id, plain_names = name_index(df)
+name_by_id, plain_names, league_list = name_index(df)
 
 
 @st.cache_data(show_spinner=False, ttl=6 * 3600)
 def cached_extract(prompt: str, models: tuple) -> dict:
-    """Gleiche Anfrage = gleiches Ergebnis ohne erneuten API-Aufruf (Beispiel-Buttons sofort)."""
     res = core.extract_query(client, prompt, use_schema=True, models=list(models))
     res["query"] = res["query"].model_dump() if res["query"] is not None else None
     return res
 
 
-# ---------------------------------------------------------
-# Visualisierung (gecacht, feste Größe)
-# ---------------------------------------------------------
 @st.cache_data(show_spinner=False)
 def radar_png(profiles: tuple, soll: tuple | None, soll_label: str) -> bytes:
-    """profiles: ((Name, (6 Werte 0-1)), ...). Liefert PNG-Bytes in fester Größe."""
     labels = [core.SKILL_MAP[s] for s in core.SKILL_COLUMNS]
     angles = np.linspace(0, 2 * np.pi, len(labels), endpoint=False).tolist()
     angles += angles[:1]
     fig, ax = plt.subplots(figsize=(4.2, 4.2), subplot_kw={"polar": True})
-    colors = ["#004D98", "#E30613", "#2E7D32", "#F9A825", "#00838F"]
+    colors = ["#0B4F8A", "#C2410C", "#15803D", "#A16207", "#0E7490"]
     if soll is not None:
         vals = [v * 100 for v in soll]
         ax.plot(angles, vals + vals[:1], color="#64748B", linestyle="--", linewidth=1.5, label=soll_label)
@@ -140,27 +154,29 @@ def radar_png(profiles: tuple, soll: tuple | None, soll_label: str) -> bytes:
         ax.plot(angles, vals + vals[:1], color=colors[i % 5], linewidth=2, label=name)
         ax.fill(angles, vals + vals[:1], color=colors[i % 5], alpha=0.10)
     ax.set_xticks(angles[:-1])
-    ax.set_xticklabels(labels, fontsize=9)
+    ax.set_xticklabels(labels, fontsize=9, color="#1E293B")
     ax.set_ylim(0, 100)
     ax.set_yticks([25, 50, 75])
     ax.set_yticklabels(["25", "50", "75"], fontsize=7, color="#94A3B8")
+    ax.grid(color="#E2E8F0")
+    ax.spines["polar"].set_color("#CBD5E1")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=2, fontsize=8, frameon=False)
     fig.tight_layout()
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", transparent=True)
     plt.close(fig)
     return buf.getvalue()
 
 
 def show_radar(players: pd.DataFrame, soll=None, soll_label="SOLL-Profil", width=380):
-    profiles = tuple(
-        (r["short_name"], tuple(float(r[f"{s}_scaled"]) for s in core.SKILL_COLUMNS))
-        for _, r in players.iterrows()
-    )
+    profiles = tuple((r["short_name"], tuple(float(r[f"{s}_scaled"]) for s in core.SKILL_COLUMNS))
+                     for _, r in players.iterrows())
     soll_t = tuple(float(v) for v in soll) if soll is not None else None
     st.image(radar_png(profiles, soll_t, soll_label), width=width)
-    st.caption("Radar-Chart: IST-Profil (Linie) vs. SOLL-Profil (gestrichelt), Werte skaliert 0-100.",
-               help=GLOSSARY["SOLL-Profil"] + " " + GLOSSARY["IST-Profil"])
+
+
+def fmt_value(v):
+    return f"{v / 1e6:.1f} Mio. €" if v >= 1e6 else f"{v / 1e3:.0f} Tsd. €"
 
 
 # ---------------------------------------------------------
@@ -180,8 +196,7 @@ def _pdf_safe(value):
         parts = re.split(r"(\s+)", line)
         lines.append("".join(
             "\n".join(p[i:i + 60] for i in range(0, len(p), 60)) if len(p) > 60 and not p.isspace() else p
-            for p in parts
-        ))
+            for p in parts))
     return "\n".join(lines)
 
 
@@ -231,65 +246,300 @@ def toggle_shortlist(pid):
         st.session_state["shortlist"].append(pid)
 
 
-# ---------------------------------------------------------
-# Sidebar
-# ---------------------------------------------------------
-st.sidebar.header("🎛️ Feinjustierung")
-st.sidebar.caption("Die Regler wirken zusätzlich zu den Werten aus der Anfrage (Human-in-the-Loop).")
-malocher_mode = st.sidebar.checkbox("⚒️ Nur Malocher (Index ≥ 70)", value=False, help=GLOSSARY["Malocher-Index"])
-roi_mode = st.sidebar.checkbox("💎 Nur Schnäppchen (ROI ≥ 1,5)", value=False, help=GLOSSARY["ROI"])
-override_max_value = st.sidebar.slider("Maximaler Marktwert (€)", 500_000, 100_000_000, 100_000_000, 500_000)
-override_max_age = st.sidebar.slider("Maximales Alter", 16, 40, 40)
-override_min_potential = st.sidebar.slider("Mindest-Potenzial (POT)", 40, 95, 40, help=GLOSSARY["POT"])
-tolerance_pct = st.sidebar.slider(
-    "Toleranz an harten Grenzen (%)", 0, 20, 10,
-    help="Spieler bis zu X % über dem Budget bzw. 1 Jahr über dem Höchstalter werden mit Abschlag "
-         "gezeigt und als Toleranz-Treffer markiert. 0 = klassischer harter Filter.",
-)
-badge_scope = st.sidebar.radio("Perzentil-Vergleich", ["Position (alle Ligen)", "Position + Liga"], index=1,
-                               help=GLOSSARY["Perzentil"])
-scope = "league" if badge_scope.startswith("Position +") else "position"
-
-st.sidebar.divider()
-st.sidebar.subheader("⭐ Meine Shortlist")
-if st.session_state["shortlist"]:
-    for pid in list(st.session_state["shortlist"]):
-        c1, c2 = st.sidebar.columns([4, 1])
-        c1.write(name_by_id.get(pid, pid))
-        if c2.button("×", key=f"rm_{pid}", help="Von der Shortlist entfernen"):
-            toggle_shortlist(pid)
+def player_card(r, rank, key_prefix, badges=None):
+    with st.container(border=True):
+        warn = '<span class="ms-badge ms-warn">Toleranz-Treffer</span>' if r.get("near_miss") else ""
+        club = r["club_name"] if isinstance(r["club_name"], str) else "vereinslos"
+        st.markdown(
+            f'<div class="ms-card-name"><span class="ms-rank">{rank}</span>{r["short_name"]}</div>'
+            f'<div class="ms-card-sub">{r["player_positions"]} · {int(r["age"])} J. · {club}<br>'
+            f'{r["league_name"]} · {fmt_value(r["value_eur"])}</div>{warn}',
+            unsafe_allow_html=True)
+        stats = [("Ähnlichkeit", f"{r['similarity_%']:.0f} %", GLOSSARY["Profil-Ähnlichkeit"]),
+                 ("OVR / POT", f"{int(r['overall'])} / {int(r['potential'])}", GLOSSARY["OVR"] + " " + GLOSSARY["POT"]),
+                 ("Malocher", f"{r['malocher_index']:.0f}", GLOSSARY["Malocher-Index"]),
+                 ("Score", f"{r['scouting_score']:.1f}", GLOSSARY["Scouting Score"])]
+        st.markdown('<div class="ms-stats">' + "".join(
+            f'<div class="ms-stat" title="{html.escape(h, quote=True)}"><div class="ms-stat-l">{l} '
+            f'<span class="ms-q">?</span></div><div class="ms-stat-v">{v}</div></div>'
+            for l, v, h in stats) + '</div>', unsafe_allow_html=True)
+        if badges:
+            st.markdown("".join(f'<span class="ms-badge">{b}</span>' for b in badges[:2]), unsafe_allow_html=True)
+        saved = r["player_id"] in st.session_state["shortlist"]
+        if st.button("Gespeichert ✓" if saved else "Auf Shortlist", key=f"{key_prefix}_{r['player_id']}",
+                     width="stretch", type="secondary"):
+            toggle_shortlist(r["player_id"])
             st.rerun()
-    short_df = df[df["player_id"].isin(st.session_state["shortlist"])]
-    st.sidebar.download_button("📥 Shortlist als CSV", short_df.to_csv(index=False).encode("utf-8"),
-                               "malocher_shortlist.csv", "text/csv")
-    try:
-        st.sidebar.download_button("📄 Shortlist als PDF", create_shortlist_pdf(short_df),
-                                   "malocher_shortlist.pdf", "application/pdf")
-    except Exception as err:
-        st.sidebar.caption(f"PDF-Export Fehler: {err}")
-else:
-    st.sidebar.caption("Noch keine Spieler gespeichert.")
 
-if st.session_state["query_log"]:
-    st.sidebar.divider()
-    st.sidebar.download_button(
-        "🧾 Anfrage-Protokoll (CSV)",
-        pd.DataFrame(st.session_state["query_log"]).to_csv(index=False).encode("utf-8"),
-        "malocher_query_log.csv", "text/csv",
-    )
-
-st.sidebar.divider()
-with st.sidebar.expander("📖 Glossar"):
-    for k, v in GLOSSARY.items():
-        st.markdown(f"**{k}**: {v}")
-    st.markdown("**Positionen**: " + ", ".join(f"{k} = {v}" for k, v in POSITIONS.items()))
-st.sidebar.caption(f"KI-Modell: {MODELS[0]} (Fallback: {', '.join(MODELS[1:])})")
 
 # ---------------------------------------------------------
-# Einzelspieler-Steckbrief (Suche statt 18.000er-Liste -> schneller)
+# Sidebar: Filter & Shortlist
 # ---------------------------------------------------------
-with st.expander("👤 Einzelspieler-Steckbrief", expanded=False):
-    term = st.text_input("Spielername eingeben", placeholder="z. B. Kimmich", key="lookup_term")
+with st.sidebar:
+    st.subheader("Filter")
+    st.caption("Wirken zusätzlich zu den Werten aus der Anfrage.")
+    leagues = st.multiselect("Ligen", league_list, placeholder="Alle Ligen",
+                             help="Nur Spieler aus den gewählten Ligen. Leer = alle Ligen.")
+    override_max_value = st.slider("Max. Marktwert (Mio. €)", 0.5, 100.0, 100.0, 0.5) * 1e6
+    override_max_age = st.slider("Max. Alter", 16, 40, 40)
+    override_min_potential = st.slider("Min. Potenzial (POT)", 40, 95, 40, help=GLOSSARY["POT"])
+    malocher_mode = st.toggle("Nur Malocher-Index ≥ 70", help=GLOSSARY["Malocher-Index"])
+    roi_mode = st.toggle("Nur ROI ≥ 1,5", help=GLOSSARY["ROI"])
+    with st.expander("Erweitert"):
+        tolerance_pct = st.slider("Toleranz an Grenzen (%)", 0, 20, 10,
+                                  help="Spieler bis X % über Budget bzw. 1 Jahr über Höchstalter werden mit "
+                                       "Abschlag gezeigt. 0 = harter Filter.")
+        scope = "league" if st.radio("Perzentil-Vergleich", ["Position + Liga", "Position (alle Ligen)"],
+                                     help=GLOSSARY["Perzentil"]) == "Position + Liga" else "position"
+
+    st.divider()
+    st.subheader(f"Shortlist ({len(st.session_state['shortlist'])})")
+    if st.session_state["shortlist"]:
+        for pid in list(st.session_state["shortlist"]):
+            c1, c2 = st.columns([5, 1])
+            c1.write(name_by_id.get(pid, pid))
+            if c2.button("×", key=f"rm_{pid}", help="Entfernen"):
+                toggle_shortlist(pid)
+                st.rerun()
+        short_df = df[df["player_id"].isin(st.session_state["shortlist"])]
+        c1, c2 = st.columns(2)
+        c1.download_button("CSV", short_df.to_csv(index=False).encode("utf-8"), "malocher_shortlist.csv",
+                           "text/csv", width="stretch")
+        try:
+            c2.download_button("PDF", create_shortlist_pdf(short_df), "malocher_shortlist.pdf",
+                               "application/pdf", width="stretch")
+        except Exception as err:
+            st.caption(f"PDF-Export Fehler: {err}")
+    else:
+        st.caption("Noch keine Spieler gespeichert.")
+    if st.session_state["query_log"]:
+        st.download_button("Anfrage-Protokoll (CSV)",
+                           pd.DataFrame(st.session_state["query_log"]).to_csv(index=False).encode("utf-8"),
+                           "malocher_query_log.csv", "text/csv", width="stretch")
+    st.divider()
+    st.caption(f"KI-Modell: {MODELS[0]} · Fallback: {', '.join(MODELS[1:])}")
+    st.caption("Datenbasis: EA SPORTS FC 26 (Stand 21.09.2025, 18.405 Spieler). Spiel-Ratings, keine realen "
+               "Leistungsdaten.")
+
+tab_search, tab_profile, tab_chat, tab_method = st.tabs(["Suche", "Spieler-Steckbrief", "Scout-Chat", "Methodik & Glossar"])
+
+# ---------------------------------------------------------
+# Tab: Suche
+# ---------------------------------------------------------
+with tab_search:
+    with st.form("search_form", border=False):
+        c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
+        user_prompt = c1.text_input(
+            "Welchen Spieler suchst du?", value=st.session_state["selected_prompt"],
+            placeholder="z. B. laufstarker, zweikampfstarker Sechser unter 5 Mio. € für den VfL Bochum")
+        submitted = c2.form_submit_button("Analysieren", type="primary", width="stretch")
+    examples = {
+        "Schalke: spielstarker IV": "Schlage mir einen spielstarken Innenverteidiger mit gutem Spielaufbau für Schalke 04 vor",
+        "BVB: Offensivtalent": "Finde ein junges Offensivtalent mit hohem Entwicklungspotenzial für Borussia Dortmund",
+        "Bochum: Malocher-Sechser": "Ich suche einen laufstarken, zweikampfstarken Sechser unter 5 Mio. Euro für den VfL Bochum",
+        "Wie Kimmich, günstiger": "Gib mir einen Spieler wie Joshua Kimmich, aber günstiger als 15 Mio.",
+    }
+    clicked = st.pills("Beispiele", list(examples), selection_mode="single", key="example_pill",
+                       label_visibility="collapsed")
+    if clicked and examples[clicked] != st.session_state["last_processed"] and not submitted:
+        user_prompt = examples[clicked]
+        st.session_state["selected_prompt"] = user_prompt
+
+    run = bool(submitted or (user_prompt and user_prompt != st.session_state["last_processed"]))
+    if run:
+        if len(user_prompt.split()) < 3:
+            st.warning("Die Anfrage ist sehr kurz. Bitte Position, Anforderung oder Verein angeben.")
+        else:
+            st.session_state["last_processed"] = user_prompt
+            with st.status("Anfrage wird analysiert ...", expanded=False) as status:
+                st.write("Gemini übersetzt die Anfrage in Suchparameter ...")
+                res = cached_extract(user_prompt, tuple(MODELS))
+                st.write("Schema-Prüfung ...")
+                if res["valid"]:
+                    status.update(label=f"Suchparameter erkannt ({res['model']}, {res['latency_s']} s)",
+                                  state="complete")
+                else:
+                    status.update(label="KI-Antwort verworfen", state="error")
+            st.session_state["query_log"].append({
+                "zeit": datetime.now().isoformat(timespec="seconds"), "anfrage": user_prompt,
+                "modell": res["model"], "schema_valide": res["valid"], "latenz_s": res["latency_s"],
+                "json": res["raw"], "fehler": res["error"]})
+            if res["valid"]:
+                st.session_state["query"] = core.ScoutQuery.model_validate(res["query"])
+                st.session_state["extraction"] = res
+                st.session_state["user_prompt"] = user_prompt
+                st.session_state["report"] = None
+            else:
+                st.session_state.pop("query", None)
+                st.error("Die KI-Antwort hat die Schema-Prüfung nicht bestanden und wurde verworfen. "
+                         f"{res['error'] or ''}")
+
+    if "query" not in st.session_state:
+        st.info("Beschreibe den gesuchten Spieler in eigenen Worten oder wähle ein Beispiel.")
+    else:
+        query: core.ScoutQuery = st.session_state["query"]
+        ext = st.session_state["extraction"]
+        user_prompt = st.session_state["user_prompt"]
+        query, club_cat = core.apply_club_defaults(query)
+        query = query.model_copy(update={
+            "max_value_eur": min(query.max_value_eur or 10**12, override_max_value),
+            "max_age": min(query.max_age or 99, override_max_age),
+            "min_potential": max(query.min_potential or 0, override_min_potential)})
+        club = query.club_name or "Verein"
+        out = core.rank_players(df, query, user_prompt, tolerance=tolerance_pct / 100,
+                                malocher_min=70 if malocher_mode else None, roi_min=1.5 if roi_mode else None,
+                                leagues=leagues or None)
+        results, meta = out["results"], out["meta"]
+
+        chips = []
+        q = ext["query"]
+        if q.get("positions"):
+            chips.append("Position: " + ", ".join(f"{p} ({POSITIONS[p]})" for p in q["positions"]))
+        if q.get("max_value_eur"):
+            chips.append(f"Budget ≤ {fmt_value(q['max_value_eur'])}")
+        if q.get("max_age"):
+            chips.append(f"Alter ≤ {q['max_age']}")
+        if q.get("club_name"):
+            chips.append(f"Verein: {q['club_name']}")
+        if q.get("similar_to_player"):
+            chips.append(f"Ähnlich wie: {q['similar_to_player']}")
+        chips.append("Fokus: " + ", ".join(meta["labels"]))
+        if leagues:
+            chips.append(f"Ligen: {len(leagues)}")
+        st.markdown("".join(f'<span class="ms-badge">{c}</span>' for c in chips), unsafe_allow_html=True)
+        with st.expander("Technische Details: validiertes JSON"):
+            st.json({k: v for k, v in q.items() if v not in (None, [])})
+            st.caption(f"Schema-Prüfung bestanden · Modell {ext['model']} · {ext['latency_s']} s · "
+                       f"Taktik-Quelle: {meta['focus_source']} · {meta['n_candidates']} Kandidaten nach Filter"
+                       + (f" · Budgetannahme für Kategorie '{club_cat}'" if club_cat else ""))
+
+        if results.empty:
+            st.warning("Keine Spieler gefunden. Filter lockern oder Anfrage breiter formulieren.")
+        else:
+            top = results.head(5).copy()
+            st.session_state["top_matches"] = top
+            best = top.iloc[0]
+            soll_label = f"Referenz: {meta['reference']}" if meta["reference"] else "SOLL-Profil"
+
+            st.subheader("Top-Empfehlung")
+            c1, c2 = st.columns([3, 2], gap="large")
+            with c1:
+                bclub = best["club_name"] if isinstance(best["club_name"], str) else "vereinslos"
+                st.markdown(f"#### {best['long_name']}")
+                st.caption(f"{best['player_positions']} · {int(best['age'])} Jahre · {bclub} · "
+                           f"{best['league_name']} · {fmt_value(best['value_eur'])}", help=POS_HELP)
+                m = st.columns(4)
+                m[0].metric("Ähnlichkeit", f"{best['similarity_%']:.1f} %", help=GLOSSARY["Profil-Ähnlichkeit"])
+                m[1].metric("Tactical Fit", f"{best['tactical_fit']:.1f}", help=GLOSSARY["Tactical Fit"])
+                m[2].metric("Malocher-Index", f"{best['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
+                m[3].metric("OVR / POT", f"{int(best['overall'])} / {int(best['potential'])}",
+                            help=GLOSSARY["OVR"] + " " + GLOSSARY["POT"])
+                st.markdown("**Begründung** (regelbasiert aus den Daten)")
+                for reason in core.explain(best, meta):
+                    st.markdown(f"- {reason}")
+                badges = core.player_badges(best, df, scope)
+                if badges:
+                    st.markdown("".join(f'<span class="ms-badge">{b}</span>' for b in badges),
+                                unsafe_allow_html=True, help=GLOSSARY["Perzentil"])
+            with c2:
+                if not best["is_gk"]:
+                    show_radar(top.head(1), meta["soll_vector"], soll_label, width=360)
+
+            st.subheader("Top 5 Kandidaten")
+            cols = st.columns(5)
+            for i, (_, r) in enumerate(top.iterrows()):
+                with cols[i]:
+                    player_card(r, i + 1, "card", core.player_badges(r, df, scope))
+
+            t1, t2, t3 = st.tabs(["Vergleich", "Hidden Gems", "Tabelle & Export"])
+            cc = st.column_config
+            with t1:
+                if best["is_gk"]:
+                    st.caption("Für Torhüter gibt es keinen Radar-Vergleich der Feldspieler-Attribute.")
+                else:
+                    sel = st.multiselect("Spieler (max. 5)", top["long_name"].tolist(),
+                                         default=top["long_name"].tolist()[:3], max_selections=5)
+                    if len(sel) >= 2:
+                        show_radar(top[top["long_name"].isin(sel)], meta["soll_vector"], soll_label, width=420)
+            with t2:
+                gems = results[results["potential_growth"] >= 5].sort_values(
+                    ["roi_score", "similarity_%"], ascending=False).head(5)
+                st.caption("Kandidaten mit dem höchsten ROI und mindestens +5 Entwicklungspotenzial.")
+                if gems.empty:
+                    st.caption("Keine Hidden Gems unter den aktuellen Filtern.")
+                else:
+                    g = gems[["long_name", "age", "club_name", "overall", "potential", "value_eur",
+                              "similarity_%", "roi_score"]].copy()
+                    g["value_eur"] = g["value_eur"] / 1e6
+                    st.dataframe(g, hide_index=True, width="stretch", column_config={
+                        "long_name": cc.TextColumn("Spieler"), "age": cc.NumberColumn("Alter"),
+                        "club_name": cc.TextColumn("Verein"),
+                        "overall": cc.NumberColumn("OVR", help=GLOSSARY["OVR"]),
+                        "potential": cc.NumberColumn("POT", help=GLOSSARY["POT"]),
+                        "value_eur": cc.NumberColumn("Wert (Mio. €)", format="%.2f"),
+                        "similarity_%": cc.NumberColumn("Ähnlichkeit %", help=GLOSSARY["Profil-Ähnlichkeit"]),
+                        "roi_score": cc.NumberColumn("ROI", help=GLOSSARY["ROI"])})
+            with t3:
+                table = results.head(25)[["long_name", "age", "player_positions", "club_name", "league_name",
+                                          "overall", "potential", "value_eur", "similarity_%", "tactical_fit",
+                                          "malocher_index", "roi_score", "scouting_score", "near_miss"]].copy()
+                table["value_eur"] = table["value_eur"] / 1e6
+                st.dataframe(table, hide_index=True, width="stretch", column_config={
+                    "long_name": cc.TextColumn("Spieler"), "age": cc.NumberColumn("Alter"),
+                    "player_positions": cc.TextColumn("Position", help=POS_HELP),
+                    "club_name": cc.TextColumn("Verein"), "league_name": cc.TextColumn("Liga"),
+                    "overall": cc.NumberColumn("OVR", help=GLOSSARY["OVR"]),
+                    "potential": cc.NumberColumn("POT", help=GLOSSARY["POT"]),
+                    "value_eur": cc.NumberColumn("Wert (Mio. €)", format="%.2f"),
+                    "similarity_%": cc.NumberColumn("Ähnlichkeit %", help=GLOSSARY["Profil-Ähnlichkeit"]),
+                    "tactical_fit": cc.NumberColumn("Tactical Fit", help=GLOSSARY["Tactical Fit"]),
+                    "malocher_index": cc.NumberColumn("Malocher", help=GLOSSARY["Malocher-Index"]),
+                    "roi_score": cc.NumberColumn("ROI", help=GLOSSARY["ROI"]),
+                    "scouting_score": cc.NumberColumn("Score", help=GLOSSARY["Scouting Score"]),
+                    "near_miss": cc.CheckboxColumn("Toleranz", help=GLOSSARY["Toleranz-Treffer"])})
+                st.download_button("Top 25 als CSV", table.to_csv(index=False).encode("utf-8"),
+                                   "malocher_top25.csv", "text/csv")
+
+            st.subheader(f"KI-Scouting-Bericht für {club}")
+            st.caption("Von Gemini formuliert, ausschließlich auf Basis der Daten. Vor Weitergabe prüfen.")
+            ctx_cols = ["long_name", "age", "player_positions", "club_name", "overall", "potential", "value_eur",
+                        "similarity_%", "tactical_fit", "malocher_index", "roi_score", *core.SKILL_COLUMNS]
+            rep_key = (user_prompt, tuple(top["player_id"]))
+            rep = st.session_state["report"]
+            if rep and rep["key"] == rep_key:
+                st.markdown(rep["text"])
+            elif st.button("Bericht erzeugen", type="primary"):
+                club_ctx = (core.club_context(df, query.club_name, list(query.positions))
+                            if query.club_name in set(df["club_name"].dropna()) else "")
+                report_prompt = f"""Du bist Chef-Scout bei {club}. Anfrage: "{user_prompt}"
+Taktischer Fokus: {', '.join(meta['labels'])}
+{club_ctx}
+
+Daten der Top-Kandidaten (EA SPORTS FC 26 Ratings, Marktwert in Euro):
+{top[ctx_cols].to_string(index=False)}
+
+Schreibe einen kurzen, sachlichen Scouting-Bericht:
+1. Kurzfazit  2. Passung des Top-Kandidaten  3. Vergleich mit den anderen
+4. Potenzial und Preis-Leistung  5. Risiken / offene Punkte  6. Nächste Schritte
+Verwende ausschließlich die Zahlen aus den Daten. Keine Angaben zu Verletzungen, Gehalt, Ablöse,
+Spielpraxis oder Charakter, die nicht in den Daten stehen. Nenne Zahlen exakt wie in den Daten."""
+                with st.container(border=True):
+                    text = st.write_stream(core.stream_text(client, report_prompt, MODELS))
+                st.session_state["report"] = {"key": rep_key, "text": text}
+                rep = st.session_state["report"]
+            if rep and rep["key"] == rep_key:
+                try:
+                    safe_club = re.sub(r"\W+", "_", club)
+                    st.download_button("Bericht als PDF", create_pdf_report(club, user_prompt, rep["text"], top),
+                                       f"Scouting_Bericht_{safe_club}.pdf", "application/pdf")
+                except Exception as err:
+                    st.warning(f"PDF-Erstellung fehlgeschlagen: {err}")
+
+# ---------------------------------------------------------
+# Tab: Steckbrief
+# ---------------------------------------------------------
+with tab_profile:
+    term = st.text_input("Spielername", placeholder="z. B. Kimmich", key="lookup_term")
     if term and len(term.strip()) >= 3:
         hits = df[plain_names.str.contains(re.escape(core._plain(term)), na=False)]
         hits = hits.sort_values("overall", ascending=False).head(30)
@@ -300,281 +550,79 @@ with st.expander("👤 Einzelspieler-Steckbrief", expanded=False):
                       for r in hits.itertuples()}
             pid = st.selectbox("Treffer", list(labels), format_func=labels.get)
             p = df[df["player_id"] == pid].iloc[0]
-            c1, c2 = st.columns([1, 1])
+            c1, c2 = st.columns([3, 2], gap="large")
             with c1:
-                st.subheader(p["long_name"])
-                st.write(f"**Alter:** {int(p['age'])} | **Position:** {p['player_positions']} | "
-                         f"**Verein:** {p['club_name']}")
-                st.caption(POS_HELP)
-                st.write(f"**Marktwert:** {p['value_eur'] / 1e6:.2f} Mio. €")
-                m1, m2, m3 = st.columns(3)
-                m1.metric("OVR / POT", f"{int(p['overall'])} / {int(p['potential'])}",
-                          help=GLOSSARY["OVR"] + " " + GLOSSARY["POT"])
-                m2.metric("⚒️ Malocher-Index", f"{p['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
-                m3.metric("💎 ROI", "–" if pd.isna(p["roi_score"]) else f"{p['roi_score']:.2f}", help=GLOSSARY["ROI"])
-                if st.button("✓ Auf Shortlist" if pid in st.session_state["shortlist"] else "⭐ Zur Shortlist",
+                st.markdown(f"#### {p['long_name']}")
+                st.caption(f"{p['player_positions']} · {int(p['age'])} Jahre · {p['club_name']} · "
+                           f"{p['league_name']} · {p['nationality_name']} · {fmt_value(p['value_eur'])}",
+                           help=POS_HELP)
+                m = st.columns(4)
+                m[0].metric("OVR / POT", f"{int(p['overall'])} / {int(p['potential'])}",
+                            help=GLOSSARY["OVR"] + " " + GLOSSARY["POT"])
+                m[1].metric("Malocher-Index", f"{p['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
+                m[2].metric("ROI", "–" if pd.isna(p["roi_score"]) else f"{p['roi_score']:.2f}", help=GLOSSARY["ROI"])
+                m[3].metric("Starker Fuß", "Links" if p["preferred_foot"] == "Left" else "Rechts")
+                badges = core.player_badges(p, df, scope)
+                if badges:
+                    st.markdown("".join(f'<span class="ms-badge">{b}</span>' for b in badges),
+                                unsafe_allow_html=True, help=GLOSSARY["Perzentil"])
+                if st.button("Gespeichert ✓" if pid in st.session_state["shortlist"] else "Auf Shortlist",
                              key="lk_sl"):
                     toggle_shortlist(pid)
                     st.rerun()
-                for b in core.player_badges(p, df, scope):
-                    st.write(f"🏷️ {b}")
             with c2:
                 if not p["is_gk"]:
                     show_radar(df[df["player_id"] == pid], width=340)
-
-# ---------------------------------------------------------
-# Suche
-# ---------------------------------------------------------
-st.markdown("### 🔎 Spielerprofil definieren")
-with st.form("search_form"):
-    user_prompt = st.text_input(
-        "Suchanfrage", value=st.session_state["selected_prompt"], label_visibility="collapsed",
-        placeholder="Suche einen laufstarken, zweikampfstarken Sechser unter 5 Mio. € für den VfL Bochum",
-    )
-    submitted = st.form_submit_button("🔍 Scouting-Analyse starten")
-
-st.markdown("⚡ **Beispiele:**")
-q1, q2, q3 = st.columns(3)
-examples = {
-    q1: ("🔵 Schalke: spielstarker IV", "Schlage mir einen spielstarken Innenverteidiger mit gutem Spielaufbau für Schalke 04 vor"),
-    q2: ("🟡 BVB: Offensivtalent", "Finde ein junges Offensivtalent mit hohem Entwicklungspotenzial für Borussia Dortmund"),
-    q3: ("⚒️ Bochum: Malocher-Sechser", "Ich suche einen laufstarken, zweikampfstarken Sechser unter 5 Mio. Euro für den VfL Bochum"),
-}
-clicked = None
-for col, (label, text) in examples.items():
-    if col.button(label, help=text):
-        clicked = text
-if clicked:
-    st.session_state["selected_prompt"] = clicked
-    user_prompt = clicked
-
-run = bool(clicked or submitted or (user_prompt and user_prompt != st.session_state["last_processed"]))
-
-if run:
-    if len(user_prompt.split()) < 3:
-        st.warning("Die Anfrage ist sehr kurz. Bitte Position, Anforderung oder Verein angeben.")
     else:
-        st.session_state["last_processed"] = user_prompt
-        with st.spinner("Gemini extrahiert die Suchparameter ..."):
-            res = cached_extract(user_prompt, tuple(MODELS))
-        st.session_state["query_log"].append({
-            "zeit": datetime.now().isoformat(timespec="seconds"), "anfrage": user_prompt,
-            "modell": res["model"], "schema_valide": res["valid"], "latenz_s": res["latency_s"],
-            "json": res["raw"], "fehler": res["error"],
-        })
-        if res["valid"]:
-            st.session_state["query"] = core.ScoutQuery.model_validate(res["query"])
-            st.session_state["extraction"] = res
-            st.session_state["user_prompt"] = user_prompt
-            st.session_state["report"] = None
-        else:
-            st.session_state.pop("query", None)
-            st.error("Die KI-Antwort hat die Schema-Prüfung nicht bestanden und wurde verworfen. "
-                     f"{res['error'] or ''}")
+        st.caption("Mindestens drei Buchstaben eingeben.")
 
 # ---------------------------------------------------------
-# Analyse
+# Tab: Scout-Chat (Text oder Sprache, mit Verlauf und Vereinskontext)
 # ---------------------------------------------------------
-if "query" in st.session_state:
-    query: core.ScoutQuery = st.session_state["query"]
-    ext = st.session_state["extraction"]
-    user_prompt = st.session_state["user_prompt"]
-
-    query, club_cat = core.apply_club_defaults(query)
-    query = query.model_copy(update={
-        "max_value_eur": min(query.max_value_eur or 10**12, override_max_value),
-        "max_age": min(query.max_age or 99, override_max_age),
-        "min_potential": max(query.min_potential or 0, override_min_potential),
-    })
-    club = query.club_name or "Verein"
-
-    with st.expander("🧩 Extrahierte und validierte Suchparameter", expanded=False):
-        c1, c2 = st.columns([2, 1])
-        c1.json({k: v for k, v in ext["query"].items() if v not in (None, [])})
-        c2.success(f"Schema-Prüfung bestanden ({ext['model']}, {ext['latency_s']} s)")
-        if club_cat:
-            c2.info(f"Budgetannahme für Vereinskategorie '{club_cat}' ergänzt, sofern nicht genannt.")
-        c2.caption(POS_HELP)
-
-    out = core.rank_players(
-        df, query, user_prompt, tolerance=tolerance_pct / 100,
-        malocher_min=70 if malocher_mode else None, roi_min=1.5 if roi_mode else None,
-    )
-    results, meta = out["results"], out["meta"]
-    st.info(f"🎯 Taktischer Fokus: {', '.join(meta['labels'])} (Quelle: {meta['focus_source']}). "
-            f"{meta['n_candidates']} Kandidaten nach Filter.")
-
-    if results.empty:
-        st.warning("Keine Spieler gefunden. Regler lockern oder Anfrage breiter formulieren.")
-    else:
-        top = results.head(5).copy()
-        st.session_state["top_matches"] = top
-        st.session_state["tactical_labels"] = meta["labels"]
-        best = top.iloc[0]
-        soll_label = f"Referenz: {meta['reference']}" if meta["reference"] else "SOLL-Profil"
-
-        st.markdown("### 🏆 Top-Empfehlung")
-        m = st.columns(5)
-        m[0].metric("Spieler", best["short_name"], help=f"{best['long_name']}, {best['club_name']}")
-        m[1].metric("OVR / POT", f"{int(best['overall'])} / {int(best['potential'])}",
-                    help=GLOSSARY["OVR"] + " " + GLOSSARY["POT"])
-        m[2].metric("🧭 Profil-Ähnlichkeit", f"{best['similarity_%']:.1f} %", help=GLOSSARY["Profil-Ähnlichkeit"])
-        m[3].metric("🎯 Tactical Fit", f"{best['tactical_fit']:.1f}", help=GLOSSARY["Tactical Fit"])
-        m[4].metric("⚒️ Malocher-Index", f"{best['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
-
-        c1, c2 = st.columns([3, 2])
-        with c1:
-            st.markdown("**🧠 Warum dieser Spieler?** (regelbasiert aus den Daten)")
-            for reason in core.explain(best, meta):
-                st.write(f"• {reason}")
-            badges = core.player_badges(best, df, scope)
-            if badges:
-                st.markdown("**🏷️ Perzentil-Badges**", help=GLOSSARY["Perzentil"])
-                for b in badges:
-                    st.write(f"🏷️ {b}")
-        with c2:
-            if not best["is_gk"]:
-                show_radar(top.head(1), meta["soll_vector"], soll_label)
-
-        st.markdown("### 📋 Top 5 Kandidaten")
-        table = top[["long_name", "age", "player_positions", "club_name", "overall", "potential", "value_eur",
-                     "similarity_%", "tactical_fit", "malocher_index", "roi_score", "scouting_score",
-                     "near_miss"]].copy()
-        table["value_eur"] = table["value_eur"] / 1e6
-        cc = st.column_config
-        st.dataframe(
-            table, hide_index=True, width="stretch",
-            column_config={
-                "long_name": cc.TextColumn("Spieler"),
-                "age": cc.NumberColumn("Alter"),
-                "player_positions": cc.TextColumn("Position", help=POS_HELP),
-                "club_name": cc.TextColumn("Verein"),
-                "overall": cc.NumberColumn("OVR", help=GLOSSARY["OVR"]),
-                "potential": cc.NumberColumn("POT", help=GLOSSARY["POT"]),
-                "value_eur": cc.NumberColumn("Marktwert (Mio. €)", format="%.2f"),
-                "similarity_%": cc.NumberColumn("Ähnlichkeit %", help=GLOSSARY["Profil-Ähnlichkeit"]),
-                "tactical_fit": cc.NumberColumn("Tactical Fit", help=GLOSSARY["Tactical Fit"]),
-                "malocher_index": cc.NumberColumn("Malocher", help=GLOSSARY["Malocher-Index"]),
-                "roi_score": cc.NumberColumn("ROI", help=GLOSSARY["ROI"]),
-                "scouting_score": cc.NumberColumn("Scouting Score", help=GLOSSARY["Scouting Score"]),
-                "near_miss": cc.CheckboxColumn("Toleranz", help=GLOSSARY["Toleranz-Treffer"]),
-            },
-        )
-        cols = st.columns(len(top))
-        for i, (_, r) in enumerate(top.iterrows()):
-            saved = r["player_id"] in st.session_state["shortlist"]
-            if cols[i].button("✓ Gespeichert" if saved else f"⭐ {r['short_name']}", key=f"sv_{r['player_id']}",
-                              help="Zur Shortlist hinzufügen bzw. entfernen"):
-                toggle_shortlist(r["player_id"])
-                st.rerun()
-
-        st.markdown("### 💎 Hidden Gems", help="Kandidaten mit dem höchsten ROI und mindestens +5 Entwicklungspotenzial.")
-        gems = results[results["potential_growth"] >= 5].sort_values(
-            ["roi_score", "similarity_%"], ascending=False).head(5)
-        if gems.empty:
-            st.caption("Keine Hidden Gems unter den aktuellen Filtern.")
-        else:
-            g = gems[["long_name", "age", "overall", "potential", "value_eur", "similarity_%", "roi_score"]].copy()
-            g["value_eur"] = g["value_eur"] / 1e6
-            st.dataframe(g, hide_index=True, width="stretch", column_config={
-                "long_name": cc.TextColumn("Spieler"), "age": cc.NumberColumn("Alter"),
-                "overall": cc.NumberColumn("OVR", help=GLOSSARY["OVR"]),
-                "potential": cc.NumberColumn("POT", help=GLOSSARY["POT"]),
-                "value_eur": cc.NumberColumn("Marktwert (Mio. €)", format="%.2f"),
-                "similarity_%": cc.NumberColumn("Ähnlichkeit %", help=GLOSSARY["Profil-Ähnlichkeit"]),
-                "roi_score": cc.NumberColumn("ROI", help=GLOSSARY["ROI"]),
-            })
-
-        st.markdown("### 🥊 Vergleich (Radar-Chart)")
-        if best["is_gk"]:
-            st.caption("Für Torhüter gibt es keinen Radar-Vergleich der Feldspieler-Attribute.")
-        else:
-            sel = st.multiselect("Spieler auswählen (max. 5)", top["long_name"].tolist(),
-                                 default=top["long_name"].tolist()[:3], max_selections=5)
-            if len(sel) >= 2:
-                show_radar(top[top["long_name"].isin(sel)], meta["soll_vector"], soll_label, width=420)
-
-        st.markdown(f"### 📝 KI-Scouting-Bericht für {club}")
-        st.caption("Text von Gemini, ausschließlich auf Basis der Tabelle oben. Bitte vor Weitergabe prüfen.")
-        ctx_cols = ["long_name", "age", "player_positions", "club_name", "overall", "potential", "value_eur",
-                    "similarity_%", "tactical_fit", "malocher_index", "roi_score", *core.SKILL_COLUMNS]
-        rep_key = (user_prompt, tuple(top["player_id"]))
-        rep = st.session_state["report"]
-        if rep and rep["key"] == rep_key:
-            st.markdown(rep["text"])
-        elif st.button("📝 KI-Bericht erzeugen", type="primary"):
-            report_prompt = f"""Du bist Chef-Scout bei {club}. Anfrage: "{user_prompt}"
-Taktischer Fokus: {', '.join(meta['labels'])}
-{core.club_context(df, query.club_name, list(query.positions)) if query.club_name in set(df['club_name'].dropna()) else ''}
-
-Daten der Top-Kandidaten (EA SPORTS FC 26 Ratings, Marktwert in Euro):
-{top[ctx_cols].to_string(index=False)}
-
-Schreibe einen kurzen, sachlichen Scouting-Bericht:
-1. Kurzfazit  2. Passung des Top-Kandidaten  3. Vergleich mit den anderen
-4. Potenzial und Preis-Leistung  5. Risiken / offene Punkte  6. Nächste Schritte
-Verwende ausschließlich die Zahlen aus den Daten. Keine Angaben zu Verletzungen, Gehalt, Ablöse,
-Spielpraxis oder Charakter, die nicht in den Daten stehen. Nenne Zahlen exakt wie in den Daten."""
-            text = st.write_stream(core.stream_text(client, report_prompt, MODELS))
-            st.session_state["report"] = {"key": rep_key, "text": text}
-            rep = st.session_state["report"]
-        if rep and rep["key"] == rep_key:
-            try:
-                safe_club = re.sub(r"\W+", "_", club)
-                st.download_button("📄 Bericht als PDF", create_pdf_report(club, user_prompt, rep["text"], top),
-                                   f"Scouting_Bericht_{safe_club}.pdf", "application/pdf")
-            except Exception as err:
-                st.warning(f"PDF-Erstellung fehlgeschlagen: {err}")
-else:
-    st.info("Starte eine Analyse oder nutze ein Beispiel.")
-
-# ---------------------------------------------------------
-# Chat mit Spracheingabe und Gesprächsverlauf
-# ---------------------------------------------------------
-st.divider()
-st.subheader("💬 Frage den Malocher Scout")
-st.caption("Tippen oder 🎙️ Mikrofon nutzen. Beispiele: „Passt Kimmich zu Schalke?“, „Warum nicht?“, "
-           "„Vergleiche ihn mit Xhaka.“ Die Antworten beruhen nur auf dem Datensatz.")
-if st.session_state["chat_history"] and st.button("🗑️ Gespräch zurücksetzen"):
-    st.session_state["chat_history"], st.session_state["chat_players"] = [], ""
-    st.rerun()
-for q, a in st.session_state["chat_history"]:
-    st.chat_message("user").write(q)
-    st.chat_message("assistant").write(a)
-
-chat_val = st.chat_input("Frage an den Malocher Scout ...", accept_audio=True)
-if chat_val:
-    question = (chat_val.text or "").strip()
-    if chat_val.audio is not None:
-        with st.spinner("Sprachaufnahme wird transkribiert ..."):
-            spoken, err = core.transcribe(client, chat_val.audio.getvalue(),
-                                          chat_val.audio.type or "audio/wav", MODELS)
-        if not spoken:
-            st.error(f"Transkription fehlgeschlagen: {err}")
-        question = (question + " " + spoken).strip()
-if chat_val and question:
-    st.chat_message("user").write(question)
-    ql = core._plain(question)
-    # Spielererkennung: voller Name, dann Nachname (>= 4 Zeichen)
-    hits = df[plain_names.apply(lambda n: n in ql)]
-    if hits.empty:
-        tokens = set(re.findall(r"\w{4,}", ql))
-        last = plain_names.str.split().str[-1]
-        hits = df[last.isin(tokens)]
-    hits = hits.sort_values("overall", ascending=False).head(3)
-    if not hits.empty:
-        st.session_state["chat_players"] = hits[[
-            "long_name", "age", "player_positions", "club_name", "league_name", "overall", "potential",
-            "value_eur", "malocher_index", "roi_score", *core.SKILL_COLUMNS]].to_string(index=False)
-    player_ctx = st.session_state["chat_players"] or "Kein Spieler aus der Datenbank erkannt."
-    clubs = core.find_clubs(df, question)
-    positions = hits["pos_list"].iloc[0] if not hits.empty else None
-    club_ctx = "\n\n".join(core.club_context(df, c, positions) for c in clubs) or "Kein Verein erkannt."
-    tm = st.session_state.get("top_matches")
-    top_ctx = tm[["long_name", "age", "overall", "potential", "value_eur", "malocher_index",
-                  "roi_score"]].to_string(index=False) if tm is not None else "Noch keine Suche durchgeführt."
-    history = "\n".join(f"Manager: {q}\nScout: {a}" for q, a in st.session_state["chat_history"][-6:])
-    chat_prompt = f"""Du bist der "Malocher Scout", ein datengestützter Scout. Antworte auf Deutsch,
+with tab_chat:
+    st.caption("Tippen oder Mikrofon nutzen. Beispiele: „Passt Kimmich zu Schalke?“, „Warum nicht?“, "
+               "„Vergleiche ihn mit Xhaka.“ Antworten beruhen nur auf dem Datensatz.")
+    if st.session_state["chat_history"] and st.button("Gespräch zurücksetzen"):
+        st.session_state["chat_history"], st.session_state["chat_players"] = [], ""
+        st.rerun()
+    chat_box = st.container()
+    with chat_box:
+        for q_, a_ in st.session_state["chat_history"]:
+            st.chat_message("user").write(q_)
+            st.chat_message("assistant").write(a_)
+    chat_val = st.chat_input("Frage an den Malocher Scout ...", accept_audio=True)
+    question = ""
+    if chat_val:
+        question = (chat_val.text or "").strip()
+        if chat_val.audio is not None:
+            with st.spinner("Sprachaufnahme wird transkribiert ..."):
+                spoken, err = core.transcribe(client, chat_val.audio.getvalue(),
+                                              chat_val.audio.type or "audio/wav", MODELS)
+            if not spoken:
+                st.error(f"Transkription fehlgeschlagen: {err}")
+            question = (question + " " + spoken).strip()
+    if question:
+        with chat_box:
+            st.chat_message("user").write(question)
+        ql = core._plain(question)
+        hits = df[plain_names.apply(lambda n: n in ql)]
+        if hits.empty:
+            tokens = set(re.findall(r"\w{4,}", ql))
+            hits = df[plain_names.str.split().str[-1].isin(tokens)]
+        hits = hits.sort_values("overall", ascending=False).head(3)
+        if not hits.empty:
+            st.session_state["chat_players"] = hits[[
+                "long_name", "age", "player_positions", "club_name", "league_name", "overall", "potential",
+                "value_eur", "malocher_index", "roi_score", *core.SKILL_COLUMNS]].to_string(index=False)
+        player_ctx = st.session_state["chat_players"] or "Kein Spieler aus der Datenbank erkannt."
+        clubs = core.find_clubs(df, question)
+        positions = hits["pos_list"].iloc[0] if not hits.empty else None
+        club_ctx = "\n\n".join(core.club_context(df, c, positions) for c in clubs) or "Kein Verein erkannt."
+        tm = st.session_state.get("top_matches")
+        top_ctx = tm[["long_name", "age", "overall", "potential", "value_eur", "malocher_index",
+                      "roi_score"]].to_string(index=False) if tm is not None else "Noch keine Suche durchgeführt."
+        history = "\n".join(f"Manager: {a}\nScout: {b}" for a, b in st.session_state["chat_history"][-6:])
+        chat_prompt = f"""Du bist der "Malocher Scout", ein datengestützter Scout. Antworte auf Deutsch,
 sachlich und knapp (höchstens 8 Sätze), nur auf Basis der Daten unten.
 
 Bisheriges Gespräch:
@@ -595,6 +643,39 @@ Bei Fragen, ob ein Spieler zu einem Verein passt: vergleiche OVR, Alter, Marktwe
 Kader des Vereins (Ø-Werte und Spieler auf der Position) und begründe Passung oder Nicht-Passung mit
 konkreten Zahlen. Wenn die Daten die Frage nicht beantworten, sage das. Erfinde keine Angaben zu
 Verletzungen, Gehalt, Ablöse, Spielpraxis oder Charakter."""
-    with st.chat_message("assistant"):
-        reply = st.write_stream(core.stream_text(client, chat_prompt, MODELS))
-    st.session_state["chat_history"].append((question, reply))
+        with chat_box:
+            with st.chat_message("assistant"):
+                reply = st.write_stream(core.stream_text(client, chat_prompt, MODELS))
+        st.session_state["chat_history"].append((question, reply))
+
+# ---------------------------------------------------------
+# Tab: Methodik & Glossar
+# ---------------------------------------------------------
+with tab_method:
+    c1, c2 = st.columns([3, 2], gap="large")
+    with c1:
+        st.markdown("""
+#### So arbeitet das Tool
+1. **Übersetzung:** Gemini wandelt die Anfrage in Suchparameter um (Position, Budget, Alter, Taktik, Referenzspieler).
+2. **Prüfung:** Ein Pydantic-Schema validiert die KI-Antwort. Ungültige Antworten werden verworfen.
+3. **Analyse:** Filter, Tactical Fit und Cosine Similarity zum SOLL-Profil werden deterministisch berechnet.
+4. **Erklärung:** Begründungen, Perzentile und Radar-Chart machen die Empfehlung nachvollziehbar.
+5. **Bericht und Chat:** Gemini formuliert Texte ausschließlich aus den berechneten Daten.
+
+#### Evaluation (Testset mit 36 Anfragen, Gemini 3.5 Flash-Lite)
+- Extraktion: Micro-F1 **0,93** mit Schema vs. **0,78** ohne Schema
+- Ranking: Top-5 im Mittel **85 %** Profil-Ähnlichkeit vs. **60 %** beim starren Filter
+- KI-Berichte: **498 von 498** Zahlenangaben durch die Daten belegt
+
+#### Externe Validierung des Malocher-Index
+Abgleich mit realen Event-Daten (StatsBomb Open Data: Euro 2024, Copa América 2024, Bundesliga 2023/24,
+239 Feldspieler). Der Index korreliert schwach positiv mit realer Defensivarbeit (Spearman ρ = 0,20),
+im Mittelfeld deutlicher (ρ = 0,28). Einzelne Attribute wie Antizipation (ρ = 0,52) bilden reale
+Interceptions gut ab, Aggressivität dagegen nicht das reale Pressing.
+""")
+    with c2:
+        st.markdown("#### Glossar")
+        for k, v in GLOSSARY.items():
+            st.markdown(f"**{k}:** {v}")
+        st.markdown("**Positionen:** " + ", ".join(f"{k} = {v}" for k, v in POSITIONS.items()))
+    st.caption("Quellen: EA SPORTS FC 26 Spielerdaten; StatsBomb Open Data (github.com/statsbomb/open-data).")

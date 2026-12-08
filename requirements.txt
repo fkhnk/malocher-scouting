@@ -7,3 +7,4 @@ google-genai>=1.0
 fpdf2
 pydantic>=2
 tabulate
+scipy

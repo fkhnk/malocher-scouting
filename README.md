@@ -38,3 +38,19 @@ python evaluation/evaluate.py --runs 3 --reports 10
 ```
 
 Ergebnisse in `evaluation/results/`. Modell wählbar mit `--model`.
+
+## Externe Validierung (StatsBomb Open Data)
+
+`validation/validate_malocher.py` gleicht den Malocher-Index mit realen Event-Daten ab
+(UEFA Euro 2024, Copa América 2024, 1. Bundesliga 2023/24): Pressings, Tacklings,
+Balleroberungen und Interceptions je 90 Minuten, ballbesitzbereinigt.
+
+```bash
+python validation/validate_malocher.py --download   # lädt die Rohdaten einmalig nach /tmp/sb
+```
+
+Ergebnis (239 zugeordnete Feldspieler): Spearman ρ = 0,20 (p = 0,002) für den Malocher-Index,
+ρ = 0,16 für OVR als Baseline; im Mittelfeld ρ = 0,28. Details in `validation/results/summary.md`.
+
+Daten: [StatsBomb Open Data](https://github.com/statsbomb/open-data), Nutzung gemäß StatsBomb-Lizenz
+mit Quellenangabe „Data provided by StatsBomb“.

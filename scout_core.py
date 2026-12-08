@@ -491,7 +491,7 @@ def hard_filter(df: pd.DataFrame, q: ScoutQuery, tolerance: float = 0.0) -> pd.D
 
 def rank_players(df: pd.DataFrame, q: ScoutQuery, user_text: str = "",
                  tolerance: float = 0.0, malocher_min: Optional[float] = None,
-                 roi_min: Optional[float] = None) -> dict:
+                 roi_min: Optional[float] = None, leagues: Optional[List[str]] = None) -> dict:
     """Komplette Analyse. Gibt Ergebnis-DataFrame und Metadaten zurück."""
     focus = list(q.tactical_focus)
     focus_source = "LLM"
@@ -501,6 +501,8 @@ def rank_players(df: pd.DataFrame, q: ScoutQuery, user_text: str = "",
     weights, labels = tactical_weights(focus)
 
     cand = hard_filter(df, q, tolerance)
+    if leagues:
+        cand = cand[cand["league_name"].isin(leagues)]
     if malocher_min is not None:
         cand = cand[cand["malocher_index"] >= malocher_min]
     if roi_min is not None:
