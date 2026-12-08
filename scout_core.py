@@ -67,14 +67,24 @@ PositionCode = Literal[
 ]
 TacticCode = Literal["possession", "counter", "pressing", "defensive", "attacking"]
 
-# Malocher-Index (v2): Proxy für Arbeitsrate, Zweikampf- und Pressingverhalten,
+# Malocher-Index: Proxy für Arbeitsrate, Zweikampf- und Pressingverhalten,
 # gebildet aus EA-FC-Detailattributen (Skala 0-100).
-MALOCHER_WEIGHTS = {
+# v1: theoretisch gesetzte Gewichte.
+MALOCHER_WEIGHTS_V1 = {
     "power_stamina": 0.30,             # Ausdauer  -> Laufbereitschaft
     "mentality_aggression": 0.20,      # Aggressivität -> Pressing/Zweikampf
     "defending_standing_tackle": 0.20, # Tackling -> Zweikampf
     "mentality_interceptions": 0.15,   # Antizipation -> Balleroberung
     "power_strength": 0.15,            # Robustheit
+}
+# v2 (verwendet): an realen Event-Daten kalibriert (StatsBomb Open Data, 239 Spieler),
+# 50 % v1 + 50 % NNLS-Schätzung, auf 5 %-Schritte gerundet; siehe validation/calibrate_malocher.py
+MALOCHER_WEIGHTS = {
+    "power_stamina": 0.45,
+    "mentality_aggression": 0.10,
+    "defending_standing_tackle": 0.10,
+    "mentality_interceptions": 0.25,
+    "power_strength": 0.10,
 }
 
 TACTICAL_PROFILES = {
@@ -607,3 +617,92 @@ def explain(row: pd.Series, meta: dict) -> List[str]:
     if row.get("near_miss"):
         out.append("Liegt knapp außerhalb einer harten Grenze (Toleranz-Treffer).")
     return out
+
+
+# ---------------------------------------------------------------------------
+# Faktencheck für KI-Berichte: Vergleichsaussagen ("höchste Pace", "günstigste
+# Option" ...) werden gegen die Kandidatentabelle geprüft. Zahlen allein reichen
+# nicht: In der Evaluation waren alle Zahlen korrekt, aber 4 von 56 Rangaussagen falsch.
+# ---------------------------------------------------------------------------
+_SUPERLATIVE = re.compile(
+    r"\b(höchst\w*|beste[nrsm]?|best|stärkst\w*|größt\w*|niedrigst\w*|geringst\w*|schwächst\w*|jüngst\w*|"
+    r"ältest\w*|preisgünstigst\w*|günstigst\w*|billigst\w*|teuerst\w*|schnellst\w*)", re.I)
+_METRICS = [
+    (r"ähnlich|similar", "similarity_%", "max"),
+    (r"takti\w*|tactical", "tactical_fit", "max"),
+    (r"malocher", "malocher_index", "max"),
+    (r"\broi\b|preis-leistung", "roi_score", "max"),
+    (r"potenzial|potential", "potential", "max"),
+    (r"\bpace\b|tempo|speed|geschwindigkeit|schnell", "pace", "max"),
+    (r"physis|physic|physisch", "physic", "max"),
+    (r"overall|\bovr\b|gesamtstärke", "overall", "max"),
+    (r"defens|defending", "defending", "max"),
+    (r"dribbl|technisch", "dribbling", "max"),
+    (r"schuss|shooting|abschluss", "shooting", "max"),
+    (r"passspiel|passing|passwert|\bpassen\b", "passing", "max"),
+]
+_DIRECT = [(r"jüngst", "age", "min"), (r"ältest", "age", "max"), (r"günstigst|billigst", "value_eur", "min"),
+           (r"teuerst", "value_eur", "max"), (r"schnellst|höchstgeschwindigkeit", "pace", "max")]
+_LOW = re.compile(r"niedrigst|geringst|schwächst", re.I)
+
+
+def _name_keys(name):
+    toks = [t for t in re.findall(r"[^\W\d_]+", _plain(name)) if len(t) >= 4 and t.isascii()]
+    return toks[-1:] + toks[:1] if toks else []
+
+
+def check_report(text, cand):
+    """Prüft Vergleichsaussagen eines Berichts gegen die Kandidatentabelle.
+
+    Rückgabe: (Anzahl geprüfter Aussagen, Liste der Abweichungen als dict).
+    """
+    cand = cand.reset_index(drop=True)
+    keys = {i: _name_keys(n) for i, n in cand["long_name"].items()}
+    checked, issues, ctx = 0, [], None
+    for line in re.split(r"\n+", text):
+        pl = _plain(line)
+        pos = {}
+        for i, ks in keys.items():
+            hits = [m.start() for k in ks for m in re.finditer(r"\b" + re.escape(k) + r"\b", pl)]
+            if hits:
+                pos[i] = min(hits)
+        for m in _SUPERLATIVE.finditer(line):
+            word = m.group(1).lower()
+            col = direction = None
+            for pat, c, d in _DIRECT:
+                if re.search(pat, word):
+                    col, direction = c, d
+            if col is None:
+                lo, hi = max(0, m.start() - 30), min(len(line), m.end() + 45)
+                best_dist = None
+                for pat, c, d in _METRICS:
+                    for mm in re.finditer(pat, line[lo:hi], re.I):
+                        dist = abs(lo + mm.start() - m.end()) if lo + mm.start() >= m.end() else m.start() - (lo + mm.end()) + 5
+                        if best_dist is None or dist < best_dist:
+                            best_dist, col, direction = dist, c, d
+                if col is not None and _LOW.search(word):
+                    direction = "min"
+            if col is None or col not in cand:
+                continue
+            before = {i: p for i, p in pos.items() if p <= m.start() + 5}
+            if len(pos) == 1:
+                who = next(iter(pos))
+            elif before:
+                who = max(before, key=before.get)
+            elif not pos:
+                who = ctx
+            else:
+                who = None
+            if who is None:
+                continue
+            vals = pd.to_numeric(cand[col], errors="coerce")
+            target = vals.max() if direction == "max" else vals.min()
+            checked += 1
+            if abs(vals.iloc[who] - target) > 1e-6:
+                right = cand.loc[(vals - target).abs() < 1e-6, "long_name"].tolist()
+                issues.append({"aussage": line.strip(" *-\t")[:220], "spieler": cand.at[who, "long_name"],
+                               "kennzahl": col, "wert_spieler": vals.iloc[who], "richtig": ", ".join(right),
+                               "wert_richtig": target, "richtung": direction})
+        if len(pos) == 1:
+            ctx = next(iter(pos))
+    return checked, issues

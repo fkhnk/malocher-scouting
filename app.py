@@ -63,8 +63,9 @@ GLOSSARY = {
     "Profil-Ähnlichkeit": "Cosine Similarity zwischen Skill-Profil des Spielers und SOLL-Profil bzw. "
                           "Referenzspieler, auf standardisierten Werten. 100 % = gleiche Profilform.",
     "Tactical Fit": "Gewichteter Mittelwert der sechs Hauptattribute nach dem Taktik-Fokus (0-100).",
-    "Malocher-Index": "Arbeits- und Zweikampfindex aus EA-FC-Attributen: Ausdauer 30 %, Aggressivität 20 %, "
-                      "Tackling 20 %, Antizipation 15 %, Stärke 15 % (0-100).",
+    "Malocher-Index": "Arbeits- und Zweikampfindex aus EA-FC-Attributen (0-100): Ausdauer 45 %, Antizipation 25 %, "
+                      "Aggressivität 10 %, Tackling 10 %, Stärke 10 %. Gewichte an realen StatsBomb-Event-Daten "
+                      "kalibriert.",
     "Scouting Score": "Gesamtwertung: 30 % Profil-Ähnlichkeit, 30 % Tactical Fit, 20 % Potenzial, "
                       "10 % ROI, 10 % OVR (mit Referenzspieler 50 % Ähnlichkeit).",
     "SOLL-Profil": "Wunschprofil, abgeleitet aus dem Taktik-Fokus der Anfrage.",
@@ -113,6 +114,14 @@ for key, default in {
 @st.cache_data(show_spinner="Spielerdaten werden geladen ...")
 def load():
     return core.load_data("FC26_20250921.csv")
+
+
+@st.cache_data(show_spinner=False)
+def load_events():
+    try:
+        return pd.read_csv("validation/results/malocher_validation.csv").drop_duplicates("player_id").set_index("player_id")
+    except Exception:
+        return pd.DataFrame()
 
 
 try:
@@ -205,7 +214,27 @@ def _pdf_lines(pdf, text, h=5, size=9, style=""):
     pdf.multi_cell(0, h, _pdf_safe(text), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
 
-def create_pdf_report(club, query, report, top):
+GLOSSARY_COL = {"similarity_%": "Profil-Ähnlichkeit", "tactical_fit": "Tactical Fit", "malocher_index": "Malocher-Index",
+                "roi_score": "ROI", "potential": "Potenzial", "overall": "OVR", "pace": "Tempo", "physic": "Physis",
+                "defending": "Defensive", "dribbling": "Dribbling", "shooting": "Schuss", "passing": "Passen",
+                "age": "Alter", "value_eur": "Marktwert (€)"}
+
+
+def fact_lines(n_checked, issues):
+    if not n_checked:
+        return ["Faktencheck: keine Vergleichsaussagen gefunden."]
+    if not issues:
+        word = "Vergleichsaussage" if n_checked == 1 else "Vergleichsaussagen"
+        return [f"Faktencheck: {n_checked} {word} geprüft, {'stimmt' if n_checked == 1 else 'alle stimmen'} "
+                "mit den Daten überein."]
+    out = [f"Faktencheck: {len(issues)} von {n_checked} Vergleichsaussagen widersprechen den Daten."]
+    for i in issues:
+        out.append(f"- {i['spieler']}: {i['kennzahl']} = {i['wert_spieler']:g}; "
+                   f"{'höchster' if i['richtung'] == 'max' else 'niedrigster'} Wert {i['wert_richtig']:g} ({i['richtig']})")
+    return out
+
+
+def create_pdf_report(club, query, report, top, facts=None):
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
@@ -215,6 +244,10 @@ def create_pdf_report(club, query, report, top):
     pdf.ln(3)
     _pdf_lines(pdf, "KI-generierter Bericht (auf Basis der unten gelisteten Daten):", 7, 12, "B")
     _pdf_lines(pdf, report, 6, 10)
+    if facts:
+        pdf.ln(2)
+        for line in facts:
+            _pdf_lines(pdf, line, 6, 9, "I")
     pdf.ln(3)
     _pdf_lines(pdf, "Top-Kandidaten:", 7, 11, "B")
     for _, r in top.iterrows():
@@ -528,9 +561,22 @@ Spielpraxis oder Charakter, die nicht in den Daten stehen. Nenne Zahlen exakt wi
                 st.session_state["report"] = {"key": rep_key, "text": text}
                 rep = st.session_state["report"]
             if rep and rep["key"] == rep_key:
+                n_checked, issues = core.check_report(rep["text"], top[ctx_cols])
+                facts = fact_lines(n_checked, issues)
+                if issues:
+                    with st.container(border=True):
+                        st.warning(facts[0], icon=":material/fact_check:")
+                        for i in issues:
+                            st.markdown(f"- **{i['spieler']}**: {GLOSSARY_COL.get(i['kennzahl'], i['kennzahl'])} "
+                                        f"{i['wert_spieler']:g}; {'höchster' if i['richtung'] == 'max' else 'niedrigster'} Wert ist "
+                                        f"{i['wert_richtig']:g} bei {i['richtig']}.  \n  _Aussage:_ „{i['aussage']}“")
+                else:
+                    st.success(facts[0], icon=":material/fact_check:")
+                st.caption("Der Faktencheck gleicht Rangaussagen wie „höchste Pace“ oder „günstigste Option“ "
+                           "automatisch mit der Datentabelle ab. Wertende Aussagen prüft er nicht.")
                 try:
                     safe_club = re.sub(r"\W+", "_", club)
-                    st.download_button("Bericht als PDF", create_pdf_report(club, user_prompt, rep["text"], top),
+                    st.download_button("Bericht als PDF", create_pdf_report(club, user_prompt, rep["text"], top, facts),
                                        f"Scouting_Bericht_{safe_club}.pdf", "application/pdf")
                 except Exception as err:
                     st.warning(f"PDF-Erstellung fehlgeschlagen: {err}")
@@ -566,6 +612,20 @@ with tab_profile:
                 if badges:
                     st.markdown("".join(f'<span class="ms-badge">{b}</span>' for b in badges),
                                 unsafe_allow_html=True, help=GLOSSARY["Perzentil"])
+                ev = load_events()
+                if pid in ev.index:
+                    e = ev.loc[pid]
+                    st.markdown("##### Reale Event-Daten (StatsBomb)")
+                    em = st.columns(4)
+                    for col_, (k, lab) in zip(em, [("pressures_p90", "Pressings"), ("duels_p90", "Tacklings"),
+                                                   ("recoveries_p90", "Balleroberungen"),
+                                                   ("interceptions_p90", "Interceptions")]):
+                        pct = (ev[k] < e[k]).mean() * 100
+                        col_.metric(f"{lab} / 90", f"{e[k]:.1f}".replace(".", ","),
+                                    help=f"Je 90 Minuten, ballbesitzbereinigt. Höher als {pct:.0f} % der "
+                                         f"{len(ev)} abgeglichenen Feldspieler.")
+                    st.caption(f"{int(e['minutes'])} Einsatzminuten in UEFA Euro 2024, Copa América 2024 bzw. "
+                               "1. Bundesliga 2023/24. Data provided by StatsBomb (Open Data).")
                 if st.button("Gespeichert ✓" if pid in st.session_state["shortlist"] else "Auf Shortlist",
                              key="lk_sl"):
                     toggle_shortlist(pid)
@@ -665,13 +725,20 @@ with tab_method:
 #### Evaluation (Testset mit 36 Anfragen, Gemini 3.5 Flash-Lite)
 - Extraktion: Micro-F1 **0,93** mit Schema vs. **0,78** ohne Schema
 - Ranking: Top-5 im Mittel **85 %** Profil-Ähnlichkeit vs. **60 %** beim starren Filter
-- KI-Berichte: **498 von 498** Zahlenangaben durch die Daten belegt
+- KI-Berichte: **498 von 498** Zahlenangaben belegt, aber **4 von 56** Vergleichsaussagen falsch
 
 #### Externe Validierung des Malocher-Index
 Abgleich mit realen Event-Daten (StatsBomb Open Data: Euro 2024, Copa América 2024, Bundesliga 2023/24,
-239 Feldspieler). Der Index korreliert schwach positiv mit realer Defensivarbeit (Spearman ρ = 0,20),
-im Mittelfeld deutlicher (ρ = 0,28). Einzelne Attribute wie Antizipation (ρ = 0,52) bilden reale
-Interceptions gut ab, Aggressivität dagegen nicht das reale Pressing.
+239 Feldspieler, Spearman-Rangkorrelation mit einem realen Arbeits-Score aus Pressings, Tacklings,
+Balleroberungen und Interceptions je 90 Minuten).
+- Ursprüngliche, theoretisch gesetzte Gewichte (v1): ρ = 0,20 (Kreuzvalidierung 0,19)
+- An den Event-Daten kalibrierte Gewichte (v2, im Tool verwendet): Kreuzvalidierung ρ = 0,24
+- Antizipation bildet reale Interceptions gut ab (ρ = 0,52), Aggressivität dagegen nicht das reale Pressing.
+  Deshalb wurde Aggressivität von 20 % auf 10 % gesenkt, Ausdauer und Antizipation erhöht.
+
+#### Faktencheck der KI-Berichte
+Rangaussagen wie „höchste Pace“ werden automatisch mit den Daten abgeglichen. In der Evaluation waren alle
+Zahlen korrekt, aber 4 von 56 Vergleichsaussagen falsch; der Faktencheck markiert solche Fälle.
 """)
     with c2:
         st.markdown("#### Glossar")

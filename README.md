@@ -54,3 +54,14 @@ Ergebnis (239 zugeordnete Feldspieler): Spearman ρ = 0,20 (p = 0,002) für den 
 
 Daten: [StatsBomb Open Data](https://github.com/statsbomb/open-data), Nutzung gemäß StatsBomb-Lizenz
 mit Quellenangabe „Data provided by StatsBomb“.
+
+### Kalibrierung des Malocher-Index und Faktencheck (v12)
+
+- `validation/calibrate_malocher.py`: Gewichte des Malocher-Index an den StatsBomb-Daten kalibriert
+  (nicht-negative Regression, 50 % Shrinkage zu den theoretischen Gewichten, 5-fache Kreuzvalidierung
+  mit 20 Wiederholungen). Kreuzvalidiertes Spearman ρ steigt von 0,19 (v1) auf 0,24 (v2).
+  Ergebnis in `validation/results/calibration.md`.
+- Faktencheck: `scout_core.check_report` gleicht Rangaussagen der KI-Berichte („höchste Pace“,
+  „günstigste Option“) mit der Kandidatentabelle ab; die App zeigt Abweichungen direkt unter dem Bericht.
+  `evaluation/check_reports.py` wendet ihn auf die gespeicherten Evaluationsberichte an.
+- Spieler-Steckbrief zeigt für 239 abgeglichene Spieler reale Event-Werte je 90 Minuten (StatsBomb).
