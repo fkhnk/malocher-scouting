@@ -205,7 +205,7 @@ def contrib_png(items: tuple) -> bytes:
     ax.set_xlabel("Score-Punkte gegenüber dem Durchschnitt der Kandidaten", fontsize=8, color="#64748B")
     fig.tight_layout()
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", transparent=True)
+    fig.savefig(buf, format="png", dpi=220, bbox_inches="tight", transparent=True)
     plt.close(fig)
     return buf.getvalue()
 
