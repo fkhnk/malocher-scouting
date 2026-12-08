@@ -618,7 +618,7 @@ with tab_profile:
                     st.markdown("##### Reale Event-Daten (StatsBomb)")
                     em = st.columns(4)
                     for col_, (k, lab) in zip(em, [("pressures_p90", "Pressings"), ("duels_p90", "Tacklings"),
-                                                   ("recoveries_p90", "Balleroberungen"),
+                                                   ("recoveries_p90", "Ballgewinne"),
                                                    ("interceptions_p90", "Interceptions")]):
                         pct = (ev[k] < e[k]).mean() * 100
                         col_.metric(f"{lab} / 90", f"{e[k]:.1f}".replace(".", ","),
