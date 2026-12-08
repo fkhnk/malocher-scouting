@@ -73,3 +73,10 @@ mit Quellenangabe „Data provided by StatsBomb“.
 - Robustheit: 400 Dirichlet-Varianten der Score-Gewichte je Anfrage (`scout_core.rank_stability`).
   Über die 36 Testanfragen bleiben im Mittel 77 % der Top 5 erhalten, Platz 1 in 65 % der Varianten
   (`evaluation/robustness.py`, Ergebnis in `evaluation/results/robustness.md`).
+
+### Design (v14)
+
+Eigenes Theme in Königsblau (`.streamlit/config.toml`), Schrift Inter (selbst gehostet unter `static/fonts/`,
+SIL Open Font License, siehe `LICENSE-Inter.txt`), Kartenlayout, einheitliche und auf Farbfehlsichtigkeit
+geprüfte Diagrammfarben. Kennzahlen und Spielerkarten brechen auf schmalen Bildschirmen um.
+Funktionen und Berechnungen sind gegenüber v13 unverändert.

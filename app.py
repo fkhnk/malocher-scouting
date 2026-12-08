@@ -28,28 +28,101 @@ from google import genai
 
 import scout_core as core
 
-st.set_page_config(page_title="Malocher Scouting", layout="wide", page_icon="⚒️")
+st.set_page_config(page_title="Malocher Scouting", layout="wide", page_icon=":material/sports_soccer:")
 
 st.markdown("""
 <style>
-.block-container {padding-top: 2rem; max-width: 1300px;}
-h1, h2, h3 {color: #0B2E55; letter-spacing: -0.01em;}
-.ms-hero {background: linear-gradient(120deg, #0B2E55 0%, #0B4F8A 100%); color: #fff;
-          padding: 1.3rem 1.6rem; border-radius: 0.8rem; margin-bottom: 1rem;}
-.ms-hero h1 {color: #fff; margin: 0; font-size: 1.9rem;}
-.ms-hero p {color: #D6E4F5; margin: 0.35rem 0 0 0; font-size: 0.95rem;}
-.ms-card-name {font-weight: 700; font-size: 1.05rem; color: #0B2E55; margin-bottom: 0.1rem;}
-.ms-stats {display: grid; grid-template-columns: 1fr 1fr; gap: 0.45rem 0.6rem; margin: 0.2rem 0 0.6rem;}
-.ms-stat-l {font-size: 0.74rem; color: #64748B; white-space: nowrap; cursor: help;}
-.ms-q {display: inline-block; width: 0.95rem; height: 0.95rem; line-height: 0.95rem; text-align: center;
-        border: 1px solid #94A3B8; border-radius: 50%; font-size: 0.62rem; color: #64748B;}
-.ms-stat-v {font-size: 1.25rem; font-weight: 650; color: #0B2E55; line-height: 1.3;}
-.ms-card-sub {color: #64748B; font-size: 0.82rem; margin-bottom: 0.5rem;}
-.ms-rank {display: inline-block; background: #0B4F8A; color: #fff; border-radius: 999px;
-          padding: 0 0.55rem; font-size: 0.78rem; margin-right: 0.35rem;}
-.ms-badge {display: inline-block; background: #E8EEF6; color: #0B2E55; border-radius: 999px;
-           padding: 0.1rem 0.6rem; font-size: 0.78rem; margin: 0 0.3rem 0.3rem 0;}
-.ms-warn {background: #FEF3C7; color: #92400E;}
+:root {
+  --ms-royal: #0050A0; --ms-royal-dark: #003B7A; --ms-navy: #0A1F44; --ms-tint: #EAF1FB;
+  --ms-ink: #0F1B33; --ms-muted: #5B6B82; --ms-line: #DCE4F0; --ms-card: #FFFFFF;
+  --ms-shadow: 0 1px 2px rgba(15,27,51,.04), 0 4px 16px rgba(15,27,51,.06);
+}
+header[data-testid="stHeader"] {background: transparent;}
+div[data-testid="stDecoration"] {display: none;}
+.block-container {padding-top: 1.6rem; padding-bottom: 3rem; max-width: 1240px;}
+h1, h2, h3, h4 {color: var(--ms-navy); letter-spacing: -0.015em;}
+h2 {font-size: 1.45rem !important;} h3 {font-size: 1.2rem !important;}
+
+/* Hero */
+.ms-hero {position: relative; overflow: hidden; border-radius: 1.1rem; padding: 1.6rem 1.9rem 1.5rem;
+  margin-bottom: 1.2rem; color: #fff;
+  background: radial-gradient(1200px 300px at 85% -40%, rgba(255,255,255,.16), transparent 60%),
+              linear-gradient(115deg, #0A1F44 0%, #003B7A 45%, #0050A0 100%);
+  box-shadow: 0 10px 30px rgba(0,59,122,.25);}
+.ms-hero::after {content: ""; position: absolute; right: -60px; top: -60px; width: 260px; height: 260px;
+  border-radius: 50%; border: 40px solid rgba(255,255,255,.05);}
+.ms-hero .ms-eyebrow {font-size: .72rem; letter-spacing: .14em; text-transform: uppercase; font-weight: 600;
+  color: #9CC3F5; margin-bottom: .35rem;}
+.ms-hero h1 {color: #fff; margin: 0; font-size: 2rem; font-weight: 700; letter-spacing: -0.02em;}
+.ms-hero p {color: #D7E6FA; margin: .45rem 0 .9rem; font-size: .98rem; max-width: 760px; line-height: 1.5;}
+.ms-chip {display: inline-block; padding: .22rem .7rem; margin: 0 .4rem .3rem 0; border-radius: 999px;
+  font-size: .76rem; font-weight: 500; color: #fff; background: rgba(255,255,255,.12);
+  border: 1px solid rgba(255,255,255,.22);}
+
+/* Tabs */
+div[data-baseweb="tab-list"] {gap: .25rem; border-bottom: 1px solid var(--ms-line);}
+button[data-baseweb="tab"] {padding: .55rem .9rem; border-radius: .6rem .6rem 0 0; font-weight: 500;}
+button[data-baseweb="tab"][aria-selected="true"] {color: var(--ms-royal); background: var(--ms-tint);}
+button[data-baseweb="tab"] p {font-size: .95rem;}
+
+/* Karten (st.container(border=True)) */
+div[data-testid="stVerticalBlockBorderWrapper"] {background: var(--ms-card); border-color: var(--ms-line) !important;
+  box-shadow: var(--ms-shadow); border-radius: 1rem !important; transition: box-shadow .15s ease, transform .15s ease;}
+div[data-testid="stVerticalBlockBorderWrapper"]:hover {box-shadow: 0 2px 4px rgba(15,27,51,.06), 0 10px 26px rgba(0,59,122,.12);}
+
+/* Kennzahlen */
+div[data-testid="stMetric"] {background: var(--ms-card); border: 1px solid var(--ms-line); border-radius: .9rem;
+  padding: .7rem .9rem; box-shadow: var(--ms-shadow);}
+div[data-testid="stMetricLabel"] p {font-size: .74rem !important; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--ms-muted); font-weight: 600;}
+div[data-testid="stMetricValue"] {font-size: 1.55rem !important; font-weight: 700; color: var(--ms-navy);}
+
+/* Buttons und Eingaben */
+.stButton button, .stDownloadButton button, .stFormSubmitButton button {font-weight: 600; min-height: 2.6rem;}
+.stButton button[kind="secondary"]:hover, .stDownloadButton button:hover {border-color: var(--ms-royal); color: var(--ms-royal);}
+div[data-testid="stTextInput"] input {min-height: 2.6rem;}
+
+/* Sidebar */
+section[data-testid="stSidebar"] h2, section[data-testid="stSidebar"] h3 {font-size: 1rem !important;
+  text-transform: uppercase; letter-spacing: .08em; color: var(--ms-muted);}
+
+/* Spielerkarten */
+.ms-card-name {font-weight: 700; font-size: 1.02rem; color: var(--ms-navy); margin-bottom: .15rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;}
+.ms-card-sub {color: var(--ms-muted); font-size: .8rem; margin-bottom: .55rem; line-height: 1.45;}
+.ms-rank {display: inline-flex; align-items: center; justify-content: center; width: 1.45rem; height: 1.45rem;
+  background: var(--ms-royal); color: #fff; border-radius: 50%; font-size: .75rem; font-weight: 700; margin-right: .45rem;}
+.ms-stats {display: grid; grid-template-columns: 1fr 1fr; gap: .55rem .6rem; margin: .35rem 0 .7rem;
+  padding-top: .6rem; border-top: 1px solid var(--ms-line);}
+.ms-stat-l {font-size: .68rem; color: var(--ms-muted); white-space: nowrap; cursor: help; text-transform: uppercase;
+  letter-spacing: .05em; font-weight: 600;}
+.ms-q {display: inline-flex; align-items: center; justify-content: center; width: .9rem; height: .9rem;
+  border: 1px solid #A8B6CA; border-radius: 50%; font-size: .58rem; color: var(--ms-muted); text-transform: none;}
+.ms-stat-v {font-size: 1.2rem; font-weight: 700; color: var(--ms-navy); line-height: 1.25;}
+.ms-robust {display: flex; align-items: center; gap: .45rem; font-size: .74rem; color: var(--ms-muted); margin-bottom: .6rem; cursor: help;}
+.ms-bar {flex: 1; height: .38rem; background: var(--ms-tint); border-radius: 999px; overflow: hidden;}
+.ms-bar > span {display: block; height: 100%; background: var(--ms-royal); border-radius: 999px;}
+.ms-badge {display: inline-block; background: var(--ms-tint); color: var(--ms-royal-dark); border-radius: 999px;
+  padding: .14rem .62rem; font-size: .75rem; font-weight: 500; margin: 0 .3rem .3rem 0;}
+.ms-warn {background: #FFF4E5; color: #8A4B08;}
+.ms-section {display: flex; align-items: baseline; gap: .6rem; margin: 1.4rem 0 .6rem;}
+.ms-section h3 {margin: 0;}
+.ms-section span {color: var(--ms-muted); font-size: .85rem;}
+
+/* Umbruchfähige Reihen: Kennzahlen und Spielerkarten */
+[class*="st-key-ms_metrics"] div[data-testid="stHorizontalBlock"] {display: grid !important;
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr)); gap: .75rem;}
+[class*="st-key-ms_metrics"] div[data-testid="stColumn"] {width: auto !important; min-width: 0 !important;}
+.st-key-ms_search div[data-testid="stColumn"]:last-child {flex: 0 0 auto !important; width: auto !important; min-width: 8.5rem !important;}
+.st-key-ms_search div[data-testid="stColumn"]:first-child {flex: 1 1 0 !important; min-width: 0 !important;}
+.st-key-ms_cards div[data-testid="stHorizontalBlock"] {flex-wrap: wrap; row-gap: 1rem;}
+.st-key-ms_cards div[data-testid="stColumn"] {flex: 1 1 12.5rem !important; min-width: 12.5rem !important;}
+div[data-testid="stMetricLabel"] p {white-space: nowrap;}
+
+@media (max-width: 900px) {
+  .ms-hero {padding: 1.2rem 1.2rem;} .ms-hero h1 {font-size: 1.5rem;}
+  div[data-testid="stMetricValue"] {font-size: 1.25rem !important;}
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -86,9 +159,13 @@ POSITIONS = {
 POS_HELP = "Positionscodes: " + "; ".join(f"{k} = {v}" for k, v in POSITIONS.items())
 
 st.markdown(
-    '<div class="ms-hero"><h1>⚒️ Malocher Scouting</h1>'
+    '<div class="ms-hero"><div class="ms-eyebrow">KI-gestütztes Scouting</div><h1>Malocher Scouting</h1>'
     "<p>Scouting-Anfragen in Alltagssprache. Gemini übersetzt sie in geprüfte Suchparameter, "
-    "die Bewertung erfolgt nachvollziehbar und reproduzierbar in Python.</p></div>",
+    "die Bewertung erfolgt nachvollziehbar und reproduzierbar in Python.</p>"
+    '<span class="ms-chip">18.405 Spieler · EA SPORTS FC 26</span>'
+    '<span class="ms-chip">Schema-validierte KI-Extraktion</span>'
+    '<span class="ms-chip">Index an StatsBomb-Daten kalibriert</span>'
+    '<span class="ms-chip">Faktencheck der KI-Berichte</span></div>',
     unsafe_allow_html=True,
 )
 
@@ -159,7 +236,7 @@ def radar_png(profiles: tuple, soll: tuple | None, soll_label: str) -> bytes:
     angles = np.linspace(0, 2 * np.pi, len(labels), endpoint=False).tolist()
     angles += angles[:1]
     fig, ax = plt.subplots(figsize=(4.2, 4.2), subplot_kw={"polar": True})
-    colors = ["#0B4F8A", "#C2410C", "#15803D", "#A16207", "#0E7490"]
+    colors = ["#0050A0", "#E8590C", "#7048E8", "#0891B2", "#C2255C"]
     if soll is not None:
         vals = [v * 100 for v in soll]
         ax.plot(angles, vals + vals[:1], color="#64748B", linestyle="--", linewidth=1.5, label=soll_label)
@@ -189,7 +266,7 @@ def contrib_png(items: tuple) -> bytes:
     vals = [v for _, v in items]
     fig, ax = plt.subplots(figsize=(4.6, 0.42 * len(items) + 0.5))
     y = np.arange(len(items))
-    ax.barh(y, vals, 0.6, color=["#0B4F8A" if v >= 0 else "#C2410C" for v in vals])
+    ax.barh(y, vals, 0.6, color=["#0050A0" if v >= 0 else "#E8590C" for v in vals])
     ax.set_yticks(y)
     ax.set_yticklabels(labels, fontsize=9, color="#1E293B")
     ax.invert_yaxis()
@@ -331,8 +408,9 @@ def player_card(r, rank, key_prefix, badges=None, stability=None):
             for l, v, h in stats) + '</div>', unsafe_allow_html=True)
         if stability is not None:
             tip = html.escape(GLOSSARY["Robustheit"], quote=True)
-            st.markdown(f'<div class="ms-card-sub" title="{tip}">Robustheit Top 5: <b>{stability * 100:.0f} %</b> '
-                        f'<span class="ms-q">?</span></div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="ms-robust" title="{tip}">Robust <div class="ms-bar"><span style="width:'
+                        f'{stability * 100:.0f}%"></span></div><b>{stability * 100:.0f} %</b></div>',
+                        unsafe_allow_html=True)
         if badges:
             st.markdown("".join(f'<span class="ms-badge">{b}</span>' for b in badges[:2]), unsafe_allow_html=True)
         saved = r["player_id"] in st.session_state["shortlist"]
@@ -398,7 +476,7 @@ tab_search, tab_profile, tab_chat, tab_method = st.tabs(["Suche", "Spieler-Steck
 # ---------------------------------------------------------
 with tab_search:
     with st.form("search_form", border=False):
-        c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
+        c1, c2 = st.container(key="ms_search").columns([5, 1], vertical_alignment="bottom")
         user_prompt = c1.text_input(
             "Welchen Spieler suchst du?", value=st.session_state["selected_prompt"],
             placeholder="z. B. laufstarker, zweikampfstarker Sechser unter 5 Mio. € für den VfL Bochum")
@@ -499,10 +577,10 @@ with tab_search:
                 st.markdown(f"#### {best['long_name']}")
                 st.caption(f"{best['player_positions']} · {int(best['age'])} Jahre · {bclub} · "
                            f"{best['league_name']} · {fmt_value(best['value_eur'])}", help=POS_HELP)
-                m = st.columns(4)
+                m = st.container(key="ms_metrics").columns(4)
                 m[0].metric("Ähnlichkeit", f"{best['similarity_%']:.1f} %", help=GLOSSARY["Profil-Ähnlichkeit"])
                 m[1].metric("Tactical Fit", f"{best['tactical_fit']:.1f}", help=GLOSSARY["Tactical Fit"])
-                m[2].metric("Malocher-Index", f"{best['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
+                m[2].metric("Malocher", f"{best['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
                 m[3].metric("OVR / POT", f"{int(best['overall'])} / {int(best['potential'])}",
                             help=GLOSSARY["OVR"] + " " + GLOSSARY["POT"])
                 st.markdown("**Begründung** (regelbasiert aus den Daten)")
@@ -528,7 +606,7 @@ with tab_search:
                     show_radar(top.head(1), meta["soll_vector"], soll_label, width=360)
 
             st.subheader("Top 5 Kandidaten")
-            cols = st.columns(5)
+            cols = st.container(key="ms_cards").columns(5)
             for i, (_, r) in enumerate(top.iterrows()):
                 with cols[i]:
                     player_card(r, i + 1, "card", core.player_badges(r, df, scope),
@@ -652,10 +730,10 @@ with tab_profile:
                 st.caption(f"{p['player_positions']} · {int(p['age'])} Jahre · {p['club_name']} · "
                            f"{p['league_name']} · {p['nationality_name']} · {fmt_value(p['value_eur'])}",
                            help=POS_HELP)
-                m = st.columns(4)
+                m = st.container(key="ms_metrics_p").columns(4)
                 m[0].metric("OVR / POT", f"{int(p['overall'])} / {int(p['potential'])}",
                             help=GLOSSARY["OVR"] + " " + GLOSSARY["POT"])
-                m[1].metric("Malocher-Index", f"{p['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
+                m[1].metric("Malocher", f"{p['malocher_index']:.1f}", help=GLOSSARY["Malocher-Index"])
                 m[2].metric("ROI", "–" if pd.isna(p["roi_score"]) else f"{p['roi_score']:.2f}", help=GLOSSARY["ROI"])
                 m[3].metric("Starker Fuß", "Links" if p["preferred_foot"] == "Left" else "Rechts")
                 badges = core.player_badges(p, df, scope)
@@ -665,14 +743,14 @@ with tab_profile:
                 ev = load_events()
                 if pid in ev.index:
                     e = ev.loc[pid]
-                    st.markdown("##### Reale Event-Daten (StatsBomb)")
-                    em = st.columns(4)
+                    st.markdown("##### Reale Event-Daten je 90 Minuten (StatsBomb)")
+                    em = st.container(key="ms_metrics_e").columns(4)
                     for col_, (k, lab) in zip(em, [("pressures_p90", "Pressings"), ("duels_p90", "Tacklings"),
                                                    ("recoveries_p90", "Ballgewinne"),
-                                                   ("interceptions_p90", "Interceptions")]):
+                                                   ("interceptions_p90", "Abgefangen")]):
                         pct = (ev[k] < e[k]).mean() * 100
-                        col_.metric(f"{lab} / 90", f"{e[k]:.1f}".replace(".", ","),
-                                    help=f"Je 90 Minuten, ballbesitzbereinigt. Höher als {pct:.0f} % der "
+                        col_.metric(lab, f"{e[k]:.1f}".replace(".", ","),
+                                    help=f"{lab} je 90 Minuten, ballbesitzbereinigt. Höher als {pct:.0f} % der "
                                          f"{len(ev)} abgeglichenen Feldspieler.")
                     st.caption(f"{int(e['minutes'])} Einsatzminuten in UEFA Euro 2024, Copa América 2024 bzw. "
                                "1. Bundesliga 2023/24. Data provided by StatsBomb (Open Data).")
