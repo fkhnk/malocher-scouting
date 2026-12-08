@@ -550,6 +550,7 @@ def rank_players(df: pd.DataFrame, q: ScoutQuery, user_text: str = "",
 
     max_roi = max(float(cand["roi_score"].max()), 0.1)
     roi_norm = np.clip(cand["roi_score"].fillna(0) / max_roi * 100, 0, 100)
+    cand["roi_norm"] = roi_norm
     # Gewichte: Mit Referenzspieler dominiert die Ähnlichkeit, sonst Ähnlichkeit + Taktik
     w_sim, w_fit, w_pot = (0.50, 0.10, 0.20) if meta["reference"] else (0.30, 0.30, 0.20)
     meta["score_weights"] = {"similarity": w_sim, "tactical_fit": w_fit, "potential": w_pot,
@@ -567,6 +568,62 @@ def rank_players(df: pd.DataFrame, q: ScoutQuery, user_text: str = "",
         cand = cand[cand["player_id"] != ref["player_id"]]
     cand = cand.sort_values(["scouting_score", "similarity_%", "potential"], ascending=False)
     return {"results": cand, "meta": meta}
+
+
+# ---------------------------------------------------------------------------
+# Erklärbarkeit: Score-Zerlegung und Robustheit
+# ---------------------------------------------------------------------------
+SCORE_COMPONENTS = [("similarity", "similarity_%", "Profil-Ähnlichkeit"),
+                    ("tactical_fit", "tactical_fit", "Tactical Fit"),
+                    ("potential", "potential", "Potenzial (POT)"),
+                    ("roi", "roi_norm", "ROI"),
+                    ("overall", "overall", "Gesamtstärke (OVR)")]
+
+
+def score_contributions(cand: pd.DataFrame, meta: dict, player_ids) -> pd.DataFrame:
+    """Beitrag jedes Kriteriums zum Scouting-Score relativ zum Durchschnitt aller Kandidaten.
+
+    Weil der Score linear ist, entsprechen diese Beiträge exakt den Shapley-Werten
+    (Basislinie: Mittelwert des Kandidatenpools), vgl. Lundberg & Lee (2017).
+    """
+    w = meta["score_weights"]
+    rows = []
+    for pid in player_ids:
+        r = cand[cand["player_id"] == pid].iloc[0]
+        row = {"player_id": pid}
+        for key, col, label in SCORE_COMPONENTS:
+            row[label] = w[key] * (float(r[col]) - float(cand[col].mean()))
+        row["Toleranz-Abschlag"] = -5.0 if r.get("near_miss", False) else 0.0
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("player_id")
+
+
+def rank_stability(cand: pd.DataFrame, meta: dict, top_n: int = 5, n_samples: int = 400,
+                   concentration: float = 40.0, seed: int = 0) -> dict:
+    """Wie stabil ist das Ranking, wenn die Gewichte des Scouting-Scores variieren?
+
+    Gewichte werden aus einer Dirichlet-Verteilung um die gesetzten Gewichte gezogen
+    (Konzentration 40: Standardabweichung je Gewicht etwa 5 bis 7 Prozentpunkte).
+    Rückgabe: Anteil der Varianten, in denen jeder Top-Spieler in den Top-n bleibt,
+    sowie Anteil, in dem der Top-1 auf Platz 1 bleibt.
+    """
+    if cand.empty:
+        return {"per_player": {}, "top1": float("nan"), "mean_top": float("nan")}
+    w = meta["score_weights"]
+    keys = [k for k, _, _ in SCORE_COMPONENTS]
+    base = np.array([w[k] for k in keys])
+    X = cand[[c for _, c, _ in SCORE_COMPONENTS]].astype(float).fillna(0).to_numpy()
+    pen = np.where(cand["near_miss"].to_numpy(), 5.0, 0.0) if "near_miss" in cand else 0.0
+    rng = np.random.default_rng(seed)
+    W = rng.dirichlet(base * concentration, size=n_samples)
+    scores = X @ W.T - np.asarray(pen)[:, None] if np.ndim(pen) else X @ W.T
+    top_ids = cand["player_id"].to_numpy()[:top_n]
+    order = np.argsort(-scores, axis=0)
+    ids = cand["player_id"].to_numpy()
+    top_sets = ids[order[:top_n]]  # top_n x n_samples
+    per = {pid: float((top_sets == pid).any(axis=0).mean()) for pid in top_ids}
+    top1 = float((ids[order[0]] == top_ids[0]).mean())
+    return {"per_player": per, "top1": top1, "mean_top": float(np.mean(list(per.values())))}
 
 
 # ---------------------------------------------------------------------------

@@ -69,6 +69,11 @@ GLOSSARY = {
     "Scouting Score": "Gesamtwertung: 30 % Profil-Ähnlichkeit, 30 % Tactical Fit, 20 % Potenzial, "
                       "10 % ROI, 10 % OVR (mit Referenzspieler 50 % Ähnlichkeit).",
     "SOLL-Profil": "Wunschprofil, abgeleitet aus dem Taktik-Fokus der Anfrage.",
+    "Robustheit": "Anteil von 400 zufälligen Varianten der Score-Gewichte (je etwa ±5 bis 7 Prozentpunkte), in "
+                  "denen der Spieler in den Top 5 bleibt. Niedrige Werte heißen: Die Platzierung hängt stark von "
+                  "der Gewichtung ab.",
+    "Score-Zerlegung": "Beitrag jedes Kriteriums zum Scouting-Score im Vergleich zum Durchschnitt aller "
+                       "Kandidaten. Weil der Score linear ist, sind das exakt die Shapley-Werte (Lundberg & Lee, 2017).",
     "Perzentil": "Top X % = besser als (100 - X) % der Vergleichsgruppe.",
     "Toleranz-Treffer": "Knapp über Budget oder Höchstalter, wegen der Toleranz mit Abschlag aufgenommen.",
 }
@@ -170,6 +175,34 @@ def radar_png(profiles: tuple, soll: tuple | None, soll_label: str) -> bytes:
     ax.grid(color="#E2E8F0")
     ax.spines["polar"].set_color("#CBD5E1")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=2, fontsize=8, frameon=False)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", transparent=True)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+@st.cache_data(show_spinner=False)
+def contrib_png(items: tuple) -> bytes:
+    """Horizontale Balken: Beitrag je Kriterium in Score-Punkten (positiv navy, negativ orange)."""
+    labels = [k for k, _ in items]
+    vals = [v for _, v in items]
+    fig, ax = plt.subplots(figsize=(4.6, 0.42 * len(items) + 0.5))
+    y = np.arange(len(items))
+    ax.barh(y, vals, 0.6, color=["#0B4F8A" if v >= 0 else "#C2410C" for v in vals])
+    ax.set_yticks(y)
+    ax.set_yticklabels(labels, fontsize=9, color="#1E293B")
+    ax.invert_yaxis()
+    ax.axvline(0, color="#64748B", linewidth=1)
+    lim = max(1.0, max(abs(v) for v in vals)) * 1.35
+    ax.set_xlim(-lim, lim)
+    for yy, v in zip(y, vals):
+        ax.text(v + (0.02 * lim if v >= 0 else -0.02 * lim), yy, f"{v:+.1f}".replace(".", ","), va="center",
+                ha="left" if v >= 0 else "right", fontsize=9, color="#1E293B")
+    ax.spines[["top", "right", "left"]].set_visible(False)
+    ax.tick_params(axis="y", length=0)
+    ax.tick_params(axis="x", labelsize=8, colors="#64748B")
+    ax.set_xlabel("Score-Punkte gegenüber dem Durchschnitt der Kandidaten", fontsize=8, color="#64748B")
     fig.tight_layout()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", transparent=True)
@@ -279,7 +312,7 @@ def toggle_shortlist(pid):
         st.session_state["shortlist"].append(pid)
 
 
-def player_card(r, rank, key_prefix, badges=None):
+def player_card(r, rank, key_prefix, badges=None, stability=None):
     with st.container(border=True):
         warn = '<span class="ms-badge ms-warn">Toleranz-Treffer</span>' if r.get("near_miss") else ""
         club = r["club_name"] if isinstance(r["club_name"], str) else "vereinslos"
@@ -296,6 +329,10 @@ def player_card(r, rank, key_prefix, badges=None):
             f'<div class="ms-stat" title="{html.escape(h, quote=True)}"><div class="ms-stat-l">{l} '
             f'<span class="ms-q">?</span></div><div class="ms-stat-v">{v}</div></div>'
             for l, v, h in stats) + '</div>', unsafe_allow_html=True)
+        if stability is not None:
+            tip = html.escape(GLOSSARY["Robustheit"], quote=True)
+            st.markdown(f'<div class="ms-card-sub" title="{tip}">Robustheit Top 5: <b>{stability * 100:.0f} %</b> '
+                        f'<span class="ms-q">?</span></div>', unsafe_allow_html=True)
         if badges:
             st.markdown("".join(f'<span class="ms-badge">{b}</span>' for b in badges[:2]), unsafe_allow_html=True)
         saved = r["player_id"] in st.session_state["shortlist"]
@@ -450,6 +487,7 @@ with tab_search:
             st.warning("Keine Spieler gefunden. Filter lockern oder Anfrage breiter formulieren.")
         else:
             top = results.head(5).copy()
+            stab = core.rank_stability(results, meta) if len(results) > 5 else {"per_player": {}, "top1": float("nan")}
             st.session_state["top_matches"] = top
             best = top.iloc[0]
             soll_label = f"Referenz: {meta['reference']}" if meta["reference"] else "SOLL-Profil"
@@ -474,6 +512,17 @@ with tab_search:
                 if badges:
                     st.markdown("".join(f'<span class="ms-badge">{b}</span>' for b in badges),
                                 unsafe_allow_html=True, help=GLOSSARY["Perzentil"])
+                contrib = core.score_contributions(results, meta, [best["player_id"]]).iloc[0]
+                items = tuple((k, round(float(v), 2)) for k, v in contrib.items() if k != "Toleranz-Abschlag" or v)
+                st.markdown("**Woraus sich der Score zusammensetzt**", help=GLOSSARY["Score-Zerlegung"])
+                st.image(contrib_png(items), width=420)
+                if len(results) > 5:
+                    t1_share = stab["top1"] * 100
+                    verdict = ("stabil" if t1_share >= 80 else "mäßig stabil" if t1_share >= 50
+                               else "abhängig von der Gewichtung")
+                    st.caption(f"Platz 1 bleibt in {t1_share:.0f} % der Gewichtsvarianten bestehen ({verdict}). "
+                               "Die Top 5 sind als Shortlist gedacht, nicht als feste Rangfolge.",
+                               help=GLOSSARY["Robustheit"])
             with c2:
                 if not best["is_gk"]:
                     show_radar(top.head(1), meta["soll_vector"], soll_label, width=360)
@@ -482,7 +531,8 @@ with tab_search:
             cols = st.columns(5)
             for i, (_, r) in enumerate(top.iterrows()):
                 with cols[i]:
-                    player_card(r, i + 1, "card", core.player_badges(r, df, scope))
+                    player_card(r, i + 1, "card", core.player_badges(r, df, scope),
+                                stab["per_player"].get(r["player_id"]))
 
             t1, t2, t3 = st.tabs(["Vergleich", "Hidden Gems", "Tabelle & Export"])
             cc = st.column_config
@@ -719,7 +769,7 @@ with tab_method:
 1. **Übersetzung:** Gemini wandelt die Anfrage in Suchparameter um (Position, Budget, Alter, Taktik, Referenzspieler).
 2. **Prüfung:** Ein Pydantic-Schema validiert die KI-Antwort. Ungültige Antworten werden verworfen.
 3. **Analyse:** Filter, Tactical Fit und Cosine Similarity zum SOLL-Profil werden deterministisch berechnet.
-4. **Erklärung:** Begründungen, Perzentile und Radar-Chart machen die Empfehlung nachvollziehbar.
+4. **Erklärung:** Begründungen, Score-Zerlegung, Perzentile und Radar-Chart machen die Empfehlung nachvollziehbar; ein Robustheitstest zeigt, wie stark das Ranking von den Gewichten abhängt.
 5. **Bericht und Chat:** Gemini formuliert Texte ausschließlich aus den berechneten Daten.
 
 #### Evaluation (Testset mit 36 Anfragen, Gemini 3.5 Flash-Lite)
@@ -735,6 +785,10 @@ Balleroberungen und Interceptions je 90 Minuten).
 - An den Event-Daten kalibrierte Gewichte (v2, im Tool verwendet): Kreuzvalidierung ρ = 0,24
 - Antizipation bildet reale Interceptions gut ab (ρ = 0,52), Aggressivität dagegen nicht das reale Pressing.
   Deshalb wurde Aggressivität von 20 % auf 10 % gesenkt, Ausdauer und Antizipation erhöht.
+
+#### Robustheit des Rankings
+Bei 400 zufälligen Varianten der Score-Gewichte bleiben über alle Testanfragen im Mittel 77 % der Top 5
+erhalten, Platz 1 aber nur in 65 % der Varianten. Die Top 5 sind deshalb als Shortlist gedacht.
 
 #### Faktencheck der KI-Berichte
 Rangaussagen wie „höchste Pace“ werden automatisch mit den Daten abgeglichen. In der Evaluation waren alle

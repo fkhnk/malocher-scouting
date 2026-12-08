@@ -65,3 +65,11 @@ mit Quellenangabe „Data provided by StatsBomb“.
   „günstigste Option“) mit der Kandidatentabelle ab; die App zeigt Abweichungen direkt unter dem Bericht.
   `evaluation/check_reports.py` wendet ihn auf die gespeicherten Evaluationsberichte an.
 - Spieler-Steckbrief zeigt für 239 abgeglichene Spieler reale Event-Werte je 90 Minuten (StatsBomb).
+
+### Erklärbarkeit und Robustheit (v13)
+
+- Score-Zerlegung: Beitrag jedes Kriteriums zum Scouting-Score gegenüber dem Durchschnitt der Kandidaten
+  (`scout_core.score_contributions`; bei linearem Score exakt Shapley-Werte).
+- Robustheit: 400 Dirichlet-Varianten der Score-Gewichte je Anfrage (`scout_core.rank_stability`).
+  Über die 36 Testanfragen bleiben im Mittel 77 % der Top 5 erhalten, Platz 1 in 65 % der Varianten
+  (`evaluation/robustness.py`, Ergebnis in `evaluation/results/robustness.md`).
