@@ -1,0 +1,508 @@
+"""
+Malocher Scout – Kernlogik (ohne Streamlit), damit App und Evaluation
+dieselben Funktionen verwenden.
+
+Pipeline:
+1. Freitext -> Gemini -> JSON, validiert gegen das Pydantic-Schema ScoutQuery
+2. Deterministische Analyse (Pandas/NumPy): Filter, Tactical Fit,
+   Cosine Similarity zum SOLL-Profil, Scouting-Score
+3. Erklärbarkeit: Perzentil-Badges (Position bzw. Position + Liga)
+
+Datenbasis: EA SPORTS FC 26 Spielerdaten (FC26_20250921.csv). Es handelt sich
+um Spiel-Ratings, nicht um reale Event- oder Trackingdaten.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import List, Literal, Optional
+
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from sklearn.metrics.pairwise import cosine_similarity
+
+# ---------------------------------------------------------------------------
+# Konstanten
+# ---------------------------------------------------------------------------
+# Stand 12/2026 laut https://ai.google.dev/gemini-api/docs/models
+FALLBACK_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+]
+
+SKILL_COLUMNS = ["pace", "shooting", "passing", "dribbling", "defending", "physic"]
+
+GK_COLUMNS = ["goalkeeping_diving", "goalkeeping_handling", "goalkeeping_kicking",
+              "goalkeeping_positioning", "goalkeeping_reflexes", "goalkeeping_speed"]
+
+SKILL_MAP = {
+    "pace": "Tempo",
+    "shooting": "Schuss",
+    "passing": "Passen",
+    "dribbling": "Dribbling",
+    "defending": "Defensive",
+    "physic": "Physis",
+}
+
+POSITION_CODES = [
+    "GK", "CB", "LB", "RB", "LWB", "RWB", "CDM", "CM", "CAM",
+    "LM", "RM", "LW", "RW", "CF", "ST",
+]
+PositionCode = Literal[
+    "GK", "CB", "LB", "RB", "LWB", "RWB", "CDM", "CM", "CAM",
+    "LM", "RM", "LW", "RW", "CF", "ST",
+]
+TacticCode = Literal["possession", "counter", "pressing", "defensive", "attacking"]
+
+# Malocher-Index (v2): Proxy für Arbeitsrate, Zweikampf- und Pressingverhalten,
+# gebildet aus EA-FC-Detailattributen (Skala 0-100).
+MALOCHER_WEIGHTS = {
+    "power_stamina": 0.30,             # Ausdauer  -> Laufbereitschaft
+    "mentality_aggression": 0.20,      # Aggressivität -> Pressing/Zweikampf
+    "defending_standing_tackle": 0.20, # Tackling -> Zweikampf
+    "mentality_interceptions": 0.15,   # Antizipation -> Balleroberung
+    "power_strength": 0.15,            # Robustheit
+}
+
+TACTICAL_PROFILES = {
+    "balanced":   {"pace": .15, "shooting": .15, "passing": .20, "dribbling": .15, "defending": .20, "physic": .15},
+    "possession": {"pace": .10, "shooting": .10, "passing": .30, "dribbling": .20, "defending": .15, "physic": .15},
+    "counter":    {"pace": .30, "shooting": .15, "passing": .20, "dribbling": .20, "defending": .05, "physic": .10},
+    "pressing":   {"pace": .20, "shooting": .05, "passing": .10, "dribbling": .10, "defending": .25, "physic": .30},
+    "defensive":  {"pace": .15, "shooting": .05, "passing": .15, "dribbling": .05, "defending": .35, "physic": .25},
+    "attacking":  {"pace": .20, "shooting": .30, "passing": .15, "dribbling": .25, "defending": .05, "physic": .05},
+}
+
+TACTICAL_LABELS = {
+    "balanced": "Ausgewogen",
+    "possession": "Ballbesitz",
+    "counter": "Umschalten/Konter",
+    "pressing": "Pressing",
+    "defensive": "Defensive",
+    "attacking": "Offensive",
+}
+
+# Nur noch Fallback, falls das LLM keinen Fokus liefert
+TACTICAL_KEYWORDS = {
+    "possession": ["ballbesitz", "kombination", "spielaufbau", "spieleröffn", "technisch", "passstark", "spielstark"],
+    "counter": ["konter", "umschalt", "gegenstoß", "transition", "schnelle angriffe"],
+    "pressing": ["pressing", "gegenpressing", "aggressiv", "intensiv", "zweikampfstark", "arbeitsintensiv", "malocher"],
+    "defensive": ["defensiv", "abwehr", "kompakt", "abräumer"],
+    "attacking": ["offensiv", "angriff", "torgefährlich", "torjäger", "kreativ", "abschlussstark", "knipser"],
+}
+
+
+# ---------------------------------------------------------------------------
+# Schema (Guardrail für die LLM-Ausgabe)
+# ---------------------------------------------------------------------------
+class ScoutQuery(BaseModel):
+    """Strukturierte Suchparameter. Alle Felder optional: null = nicht genannt."""
+
+    club_name: Optional[str] = Field(None, description="Genannter Verein, sonst null.")
+    positions: List[PositionCode] = Field(
+        default_factory=list,
+        description="FC-Positionscodes. Sechser/ZDM/Abräumer=CDM, Achter=CM, Zehner=CAM, "
+        "IV=CB, LV=LB, RV=RB, Flügel=LW/RW, Mittelstürmer/Knipser=ST.",
+    )
+    max_age: Optional[int] = Field(None, ge=15, le=45)
+    max_value_eur: Optional[int] = Field(None, ge=0, description="Maximaler Marktwert in Euro.")
+    min_overall: Optional[int] = Field(None, ge=40, le=99)
+    min_potential: Optional[int] = Field(None, ge=40, le=99)
+    preferred_foot: Optional[Literal["Left", "Right"]] = None
+    similar_to_player: Optional[str] = Field(None, description="Referenzspieler, falls genannt.")
+    tactical_focus: List[TacticCode] = Field(
+        default_factory=list,
+        description="Taktische Schwerpunkte aus der Anfrage, leer wenn keiner erkennbar.",
+    )
+
+    @field_validator("positions", "tactical_focus", mode="before")
+    @classmethod
+    def _to_list(cls, v):
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [p.strip() for p in v.split(",") if p.strip()]
+        return v
+
+
+EXTRACTION_INSTRUCTIONS = """Du bist ein Parser für Scouting-Anfragen im Profifußball.
+Übersetze die Anfrage in die Suchparameter des vorgegebenen JSON-Schemas.
+
+Regeln:
+- Nur Werte setzen, die in der Anfrage genannt oder eindeutig impliziert sind. Sonst null bzw. leere Liste.
+- Beträge in Euro als ganze Zahl (\"5 Mio.\" = 5000000, \"500k\" = 500000).
+- \"jung\" ohne Zahl = max_age 23. \"Talent\" ohne Zahl = max_age 21.
+- Positionen als FC-Codes: Sechser/ZDM/Abräumer=CDM, Achter/ZM=CM, Zehner/Spielmacher=CAM,
+  Innenverteidiger/IV=CB, Linksverteidiger=LB, Rechtsverteidiger=RB, Flügel links=LW, rechts=RW,
+  Flügelspieler ohne Seite=[LW, RW], Außenverteidiger ohne Seite=[LB, RB], Stürmer/Knipser/Neuner=ST.
+- tactical_focus: possession (Ballbesitz, Spielaufbau, spielstark), counter (Umschalten, Konter, schnell),
+  pressing (Pressing, zweikampfstark, laufstark, Malocher), defensive (defensivstark, Abräumer),
+  attacking (torgefährlich, kreativ, offensiv).
+- preferred_foot: \"Left\" bei Linksfuß, \"Right\" bei Rechtsfuß.
+
+Anfrage: \"{query}\"
+"""
+
+# Vereinsprofile (Budgetannahmen) werden NICHT mehr vom LLM erraten, sondern
+# deterministisch und transparent im Code ergänzt.
+CLUB_DEFAULTS = {
+    "top": {"clubs": ["bayern", "dortmund", "bvb", "leipzig", "leverkusen"],
+            "max_value_eur": 50_000_000, "min_overall": 78},
+    "ambitioniert": {"clubs": ["frankfurt", "stuttgart", "wolfsburg", "gladbach", "freiburg", "augsburg"],
+                     "max_value_eur": 12_000_000},
+    "tradition": {"clubs": ["schalke", "köln", "hsv", "hamburg", "hertha", "bochum", "mainz", "st. pauli", "pauli"],
+                  "max_value_eur": 4_000_000},
+}
+
+
+def apply_club_defaults(q: ScoutQuery) -> tuple[ScoutQuery, Optional[str]]:
+    """Ergänzt fehlende Budgetgrenzen anhand des Vereins. Gibt die Kategorie zurück."""
+    if not q.club_name:
+        return q, None
+    name = q.club_name.lower()
+    for cat, cfg in CLUB_DEFAULTS.items():
+        if any(c in name for c in cfg["clubs"]):
+            upd = {}
+            for key in ("max_value_eur", "min_overall"):
+                if key in cfg and getattr(q, key) is None:
+                    upd[key] = cfg[key]
+            return q.model_copy(update=upd), cat
+    return q, None
+
+
+# ---------------------------------------------------------------------------
+# LLM-Aufruf
+# ---------------------------------------------------------------------------
+def _strip_fences(text: str) -> str:
+    return text.strip().replace("```json", "").replace("```", "").strip()
+
+
+def extract_query(client, query: str, use_schema: bool = True, models=None) -> dict:
+    """
+    Extrahiert Suchparameter. Liefert ein Dict mit:
+    query (ScoutQuery|None), raw (str), valid (bool), error (str|None),
+    model (str|None), latency_s (float), mode ('schema'|'plain').
+    use_schema=False reproduziert das alte Verfahren (nur json.loads) als Baseline.
+    """
+    models = models or FALLBACK_MODELS
+    prompt = EXTRACTION_INSTRUCTIONS.format(query=query)
+    if not use_schema:
+        prompt += "\nAntworte ausschließlich mit einem JSON-Objekt ohne Markdown."
+    result = {"query": None, "raw": None, "valid": False, "error": None,
+              "model": None, "latency_s": None, "mode": "schema" if use_schema else "plain"}
+    t0 = time.time()
+    last_error = None
+    for model in models:
+        try:
+            kwargs = {"model": model, "contents": prompt}
+            if use_schema:
+                kwargs["config"] = {
+                    "response_mime_type": "application/json",
+                    "response_json_schema": ScoutQuery.model_json_schema(),
+                }
+            resp = client.models.generate_content(**kwargs)
+            text = getattr(resp, "text", None)
+            if not text:
+                last_error = "leere Antwort"
+                continue
+            result["raw"], result["model"] = text, model
+            break
+        except Exception as exc:  # Modell nicht verfügbar, Quota, ...
+            last_error = str(exc)
+    result["latency_s"] = round(time.time() - t0, 2)
+    if result["raw"] is None:
+        result["error"] = last_error
+        return result
+    try:
+        if use_schema:
+            result["query"] = ScoutQuery.model_validate_json(_strip_fences(result["raw"]))
+        else:
+            # Baseline: nur syntaktische Prüfung wie in v08, danach Schema-Check zur Messung
+            data = json.loads(_strip_fences(result["raw"]))
+            result["query"] = ScoutQuery.model_validate(data)
+        result["valid"] = True
+    except (ValidationError, json.JSONDecodeError, ValueError) as exc:
+        result["error"] = f"Validierung fehlgeschlagen: {exc}"
+    return result
+
+
+def generate_text(client, prompt: str, models=None) -> tuple[Optional[str], Optional[str]]:
+    models = models or FALLBACK_MODELS
+    last_error = None
+    for model in models:
+        try:
+            resp = client.models.generate_content(model=model, contents=prompt)
+            if getattr(resp, "text", None):
+                return resp.text, None
+        except Exception as exc:
+            last_error = str(exc)
+    return None, last_error
+
+
+# ---------------------------------------------------------------------------
+# Daten & Feature Engineering
+# ---------------------------------------------------------------------------
+def load_data(path: str = "FC26_20250921.csv") -> pd.DataFrame:
+    df = pd.read_csv(path, low_memory=False)
+    num_cols = ["age", "overall", "potential", "value_eur", *SKILL_COLUMNS, *GK_COLUMNS, *MALOCHER_WEIGHTS]
+    for col in num_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["long_name"] = df["long_name"].fillna(df["short_name"])
+    df["pos_list"] = df["player_positions"].astype(str).str.split(",").apply(
+        lambda xs: [x.strip() for x in xs]
+    )
+    df["main_pos"] = df["pos_list"].str[0]
+    df["is_gk"] = df["main_pos"] == "GK"
+    # Torhüter haben keine Feldspieler-Hauptattribute (NaN). Sie werden nur bei
+    # einer GK-Suche berücksichtigt; für Feldspieler-Vergleiche bleiben sie außen vor.
+    df["malocher_index"] = np.round(
+        sum(df[c] * w for c, w in MALOCHER_WEIGHTS.items()), 1
+    )
+    df["potential_growth"] = df["potential"] - df["overall"]
+    # Marktwert 0 = vereinslos bzw. ohne Bewertung -> kein ROI berechenbar
+    df["has_value"] = df["value_eur"].fillna(0) > 0
+    val_mio = np.maximum(df["value_eur"] / 1_000_000, 0.1)
+    df["roi_score"] = np.where(df["has_value"], np.round(df["potential_growth"] / val_mio, 2), np.nan)
+    # Min-Max-Skalierung (0-1) für Radar-Charts
+    field = df[~df["is_gk"]]
+    mins, maxs = field[SKILL_COLUMNS].min(), field[SKILL_COLUMNS].max()
+    scaled = (df[SKILL_COLUMNS] - mins) / (maxs - mins)
+    for col in SKILL_COLUMNS:
+        df[f"{col}_scaled"] = scaled[col].clip(0, 1)
+    # z-Standardisierung je Gruppe (Feldspieler / Torhüter) für Cosine Similarity:
+    # Ohne Zentrierung liegen fast alle Profile im selben Quadranten und die
+    # Cosine Similarity ist kaum trennscharf (Werte meist > 0,9).
+    for cols, mask in ((SKILL_COLUMNS, ~df["is_gk"]), (GK_COLUMNS, df["is_gk"])):
+        grp = df.loc[mask, cols]
+        z = (grp - grp.mean()) / grp.std()
+        for col in cols:
+            df.loc[mask, f"{col}_z"] = z[col]
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Taktik
+# ---------------------------------------------------------------------------
+def keyword_tactics(text: str) -> List[str]:
+    t = text.lower()
+    return [p for p, kws in TACTICAL_KEYWORDS.items() if any(k in t for k in kws)]
+
+
+def tactical_weights(focus: List[str]) -> tuple[dict, List[str]]:
+    if not focus:
+        return dict(TACTICAL_PROFILES["balanced"]), [TACTICAL_LABELS["balanced"]]
+    w = {s: 0.0 for s in SKILL_COLUMNS}
+    for p in focus:
+        for s, v in TACTICAL_PROFILES[p].items():
+            w[s] += v / len(focus)
+    return w, [TACTICAL_LABELS[p] for p in focus]
+
+
+def calc_tactical_fit(df: pd.DataFrame, weights: dict) -> np.ndarray:
+    total = sum(weights.values())
+    fit = sum(df[s].fillna(0).to_numpy() * w for s, w in weights.items()) / total
+    return np.round(fit, 1)
+
+
+def soll_profile(weights: dict) -> np.ndarray:
+    """SOLL-Profil für die Radar-Darstellung (0-1): stärkste Gewichtung = 1."""
+    v = np.array([weights[s] for s in SKILL_COLUMNS], dtype=float)
+    return v / v.max()
+
+
+def soll_profile_z(weights: dict) -> np.ndarray:
+    """SOLL-Profil im z-Raum: überdurchschnittlich in stark gewichteten Skills."""
+    v = np.array([weights[s] for s in SKILL_COLUMNS], dtype=float)
+    return v - v.mean()
+
+
+# ---------------------------------------------------------------------------
+# Suche & Ranking
+# ---------------------------------------------------------------------------
+def _plain(text: str) -> str:
+    """Kleinschreibung ohne Akzente (Håland -> haland)."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(text)).encode("ascii", "ignore").decode()
+    return t.lower().strip()
+
+
+def find_player(df: pd.DataFrame, name: str) -> Optional[pd.Series]:
+    """
+    Findet einen Spieler anhand eines Namens: exakter Treffer (Lang-/Kurzname),
+    dann alle Namensbestandteile im vollen Namen, dann Nachname = Nachname im Kurznamen.
+    Bei mehreren Treffern der Spieler mit dem höchsten OVR.
+    """
+    if not name or not str(name).strip():
+        return None
+    n = _plain(name)
+    long_p = df["long_name"].map(_plain)
+    short_p = df["short_name"].map(_plain)
+    tokens = n.split()
+    long_tokens = long_p.str.split()
+    for mask in (
+        (long_p == n) | (short_p == n),
+        long_tokens.apply(lambda lt: all(t in lt for t in tokens))
+        | (short_p.str.split().str[-1] == tokens[-1]) if len(tokens) == 1
+        else long_tokens.apply(lambda lt: all(t in lt for t in tokens)),
+        short_p.str.split().str[-1] == tokens[-1],
+        long_p.str.contains(re.escape(n), na=False),
+    ):
+        hit = df[mask]
+        if not hit.empty:
+            return hit.sort_values("overall", ascending=False).iloc[0]
+    return None
+
+
+def hard_filter(df: pd.DataFrame, q: ScoutQuery, tolerance: float = 0.0) -> pd.DataFrame:
+    """
+    Filter wie eine klassische Datenbankabfrage. tolerance (z. B. 0.10) lässt
+    Spieler knapp außerhalb von Budget/Alter zu und markiert sie (near_miss).
+    """
+    out = df.copy()
+    if q.positions:
+        wanted = set(q.positions)
+        out = out[out["pos_list"].apply(lambda ps: bool(wanted.intersection(ps)))]
+    if "GK" not in q.positions:
+        out = out[~out["is_gk"]]
+    out = out[out["has_value"]]
+    near = pd.Series(False, index=out.index)
+    if q.max_value_eur is not None:
+        lim = q.max_value_eur * (1 + tolerance)
+        near |= (out["value_eur"] > q.max_value_eur) & (out["value_eur"] <= lim)
+        out, near = out[out["value_eur"] <= lim], near[out["value_eur"] <= lim]
+    if q.max_age is not None:
+        lim = q.max_age + (1 if tolerance > 0 else 0)
+        near |= out["age"] > q.max_age
+        out, near = out[out["age"] <= lim], near[out["age"] <= lim]
+    if q.min_overall is not None:
+        out, near = out[out["overall"] >= q.min_overall], near[out["overall"] >= q.min_overall]
+    if q.min_potential is not None:
+        out, near = out[out["potential"] >= q.min_potential], near[out["potential"] >= q.min_potential]
+    if q.preferred_foot:
+        m = out["preferred_foot"].astype(str).str.lower() == q.preferred_foot.lower()
+        out, near = out[m], near[m]
+    out = out.copy()
+    out["near_miss"] = near.to_numpy()
+    return out
+
+
+def rank_players(df: pd.DataFrame, q: ScoutQuery, user_text: str = "",
+                 tolerance: float = 0.0, malocher_min: Optional[float] = None,
+                 roi_min: Optional[float] = None) -> dict:
+    """Komplette Analyse. Gibt Ergebnis-DataFrame und Metadaten zurück."""
+    focus = list(q.tactical_focus)
+    focus_source = "LLM"
+    if not focus and user_text:
+        focus = keyword_tactics(user_text)
+        focus_source = "Keyword-Fallback" if focus else "Standard"
+    weights, labels = tactical_weights(focus)
+
+    cand = hard_filter(df, q, tolerance)
+    if malocher_min is not None:
+        cand = cand[cand["malocher_index"] >= malocher_min]
+    if roi_min is not None:
+        cand = cand[cand["roi_score"] >= roi_min]
+
+    ref = find_player(df, q.similar_to_player) if q.similar_to_player else None
+    meta = {"weights": weights, "labels": labels, "focus_source": focus_source,
+            "reference": None if ref is None else ref["long_name"],
+            "soll_vector": None, "n_candidates": len(cand)}
+    if cand.empty:
+        return {"results": cand, "meta": meta}
+
+    cand = cand.copy()
+    gk_search = q.positions == ["GK"]
+    if gk_search:
+        # Torhüter: eigene Attribute, gleich gewichtet; Taktikprofile gelten nicht
+        cols = GK_COLUMNS
+        cand["tactical_fit"] = np.round(cand[GK_COLUMNS].mean(axis=1), 1)
+        meta["labels"], meta["focus_source"] = ["Torhüter-Profil"], "Standard"
+        target_z = np.ones(len(cols))
+    else:
+        cand = cand[~cand["is_gk"]]
+        cols = SKILL_COLUMNS
+        cand["tactical_fit"] = calc_tactical_fit(cand, weights)
+        target_z = soll_profile_z(weights)
+        meta["soll_vector"] = soll_profile(weights)
+    if ref is not None and ref["is_gk"] == gk_search:
+        target_z = ref[[f"{s}_z" for s in cols]].astype(float).to_numpy()
+        if not gk_search:
+            meta["soll_vector"] = ref[[f"{s}_scaled" for s in SKILL_COLUMNS]].astype(float).to_numpy()
+    X = cand[[f"{s}_z" for s in cols]].fillna(0).to_numpy()
+    cos = cosine_similarity(X, target_z.reshape(1, -1)).flatten()
+    # Cosine im zentrierten Raum liegt in [-1, 1] -> Darstellung 0-100 %
+    cand["similarity_%"] = np.round((cos + 1) / 2 * 100, 1)
+
+    max_roi = max(float(cand["roi_score"].max()), 0.1)
+    roi_norm = np.clip(cand["roi_score"].fillna(0) / max_roi * 100, 0, 100)
+    # Gewichte: Mit Referenzspieler dominiert die Ähnlichkeit, sonst Ähnlichkeit + Taktik
+    w_sim, w_fit, w_pot = (0.50, 0.10, 0.20) if meta["reference"] else (0.30, 0.30, 0.20)
+    meta["score_weights"] = {"similarity": w_sim, "tactical_fit": w_fit, "potential": w_pot,
+                             "roi": 0.10, "overall": 0.10}
+    cand["scouting_score"] = np.round(
+        w_sim * cand["similarity_%"]
+        + w_fit * cand["tactical_fit"]
+        + w_pot * cand["potential"]
+        + 0.10 * roi_norm
+        + 0.10 * cand["overall"]
+        - np.where(cand["near_miss"], 5, 0),  # Abschlag für Toleranz-Treffer
+        1,
+    )
+    if ref is not None:
+        cand = cand[cand["player_id"] != ref["player_id"]]
+    cand = cand.sort_values(["scouting_score", "similarity_%", "potential"], ascending=False)
+    return {"results": cand, "meta": meta}
+
+
+# ---------------------------------------------------------------------------
+# Erklärbarkeit
+# ---------------------------------------------------------------------------
+def percentile(df_ref: pd.DataFrame, col: str, value: float) -> float:
+    s = df_ref[col].dropna()
+    if s.empty:
+        return np.nan
+    return float((s < value).mean() * 100)
+
+
+def player_badges(row: pd.Series, df: pd.DataFrame, scope: str = "position") -> List[str]:
+    """Perzentil-Badges. scope='position' (alle Ligen) oder 'league' (gleiche Position + Liga)."""
+    pos = row["main_pos"]
+    ref = df[df["pos_list"].apply(lambda ps: pos in ps)]
+    ctx = pos
+    if scope == "league" and isinstance(row.get("league_name"), str):
+        lg = ref[ref["league_name"] == row["league_name"]]
+        if len(lg) >= 15:
+            ref, ctx = lg, f"{pos}, {row['league_name']}"
+    if len(ref) < 15:
+        ref = df
+    badges = []
+    for col, name in [("physic", "Physis"), ("defending", "Defensive"), ("pace", "Tempo"),
+                      ("passing", "Passen"), ("malocher_index", "Malocher-Index"), ("roi_score", "ROI")]:
+        val = row.get(col)
+        if pd.isna(val):
+            continue
+        top = 100 - percentile(ref, col, val)
+        if top <= 5:
+            badges.append(f"Top {max(1, int(round(top)))}% {name} ({ctx})")
+        elif top <= 15:
+            badges.append(f"Top {int(round(top))}% {name} ({ctx})")
+    return badges
+
+
+def explain(row: pd.Series, meta: dict) -> List[str]:
+    """Regelbasierte, aus den Daten ableitbare Begründungen (keine LLM-Aussagen)."""
+    out = [f"Profil-Ähnlichkeit {row['similarity_%']:.1f} % zum "
+           + (f"Referenzspieler {meta['reference']}." if meta.get("reference") else "SOLL-Profil ("
+              + ", ".join(meta["labels"]) + ").")]
+    out.append(f"Tactical Fit {row['tactical_fit']:.1f}/100.")
+    if row["potential_growth"] >= 4:
+        out.append(f"Entwicklungspotenzial +{int(row['potential_growth'])} (OVR {int(row['overall'])} -> POT {int(row['potential'])}).")
+    if row["malocher_index"] >= 75:
+        out.append(f"Malocher-Index {row['malocher_index']:.1f}.")
+    if row.get("near_miss"):
+        out.append("Liegt knapp außerhalb einer harten Grenze (Toleranz-Treffer).")
+    return out
