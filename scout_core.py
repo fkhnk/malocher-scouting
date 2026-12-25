@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from sklearn.metrics.pairwise import cosine_similarity
 
 # Bei jeder Änderung zusammen mit CORE_VERSION in app.py erhöhen
-VERSION = "15.2"
+VERSION = "15.3"
 
 # ---------------------------------------------------------------------------
 # Konstanten

@@ -20,4 +20,4 @@ Spieler mit StatsBomb-Daten (Feldspieler, >= 270 Min.): 293; eindeutig FC 26 zug
 | Angriff | 51 | -0.02 | 0.881 |
 | Mittelfeld | 73 | 0.28 | 0.0173 |
 
-Datenquelle: StatsBomb Open Data (UEFA Euro 2024, Copa América 2024, 1. Bundesliga 2023/24).
+Datenquelle: StatsBomb Open Data (UEFA Euro 2024, Copa América 2024, 1. Bundesliga 2023/24, dort nur Spiele von Bayer Leverkusen).

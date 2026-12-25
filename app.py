@@ -30,7 +30,7 @@ from google import genai
 import scout_core as core
 
 # Streamlit Cloud lädt nach einem Update nur app.py neu und behält importierte Module im Speicher
-CORE_VERSION = "15.2"
+CORE_VERSION = "15.3"
 if getattr(core, "VERSION", None) != CORE_VERSION:
     core = importlib.reload(core)
 
@@ -781,7 +781,7 @@ def player_card(r, rank, key_prefix, badges=None, stability=None):
                  ("OVR / POT", f"{int(r['overall'])} / {int(r['potential'])}", GLOSSARY["OVR"] + " " + GLOSSARY["POT"]),
                  ("Malocher", "–" if pd.isna(r["malocher_index"]) else f"{r['malocher_index']:.0f}",
                   GLOSSARY["Malocher-Index"]),
-                 ("Score", f"{r['scouting_score']:.1f}", GLOSSARY["Scouting Score"])]
+                 ("Score", f"{r['scouting_score']:.1f}".replace(".", ","), GLOSSARY["Scouting Score"])]
         st.markdown('<div class="ms-stats">' + "".join(
             f'<div class="ms-stat" title="{html.escape(h, quote=True)}"><div class="ms-stat-l">{l} '
             f'<span class="ms-q">?</span></div><div class="ms-stat-v">{v}</div></div>'
@@ -1258,7 +1258,7 @@ with tab_profile:
                         help=f"{lab} je 90 Minuten, ballbesitzbereinigt. Höher als {pct:.0f} % der "
                              f"{len(ev)} abgeglichenen Feldspieler.")
         st.caption(f"{int(e['minutes'])} Einsatzminuten in UEFA Euro 2024, Copa América 2024 bzw. "
-                   "1. Bundesliga 2023/24. Data provided by StatsBomb (Open Data).")
+                   "der Bundesliga 2023/24 (nur Spiele von Bayer Leverkusen). Data provided by StatsBomb (Open Data).")
 
     st.markdown('<div class="ms-section"><h3>Ähnliche Spieler</h3><span>gleiche Position, ähnliches Fähigkeitsprofil</span></div>',
                 unsafe_allow_html=True)
@@ -1486,7 +1486,7 @@ with tab_method:
 - KI-Berichte: **498 von 498** Zahlenangaben belegt, aber **4 von 56** Vergleichsaussagen falsch
 
 #### Externe Validierung des Malocher-Index
-Abgleich mit realen Event-Daten (StatsBomb Open Data: Euro 2024, Copa América 2024, Bundesliga 2023/24,
+Abgleich mit realen Event-Daten (StatsBomb Open Data: Euro 2024, Copa América 2024, Bundesliga 2023/24 (nur Spiele mit Bayer Leverkusen),
 239 Feldspieler, Spearman-Rangkorrelation mit einem realen Arbeits-Score aus Pressings, Tacklings,
 Balleroberungen und Interceptions je 90 Minuten).
 - Ursprüngliche, theoretisch gesetzte Gewichte (v1): ρ = 0,20 (Kreuzvalidierung 0,19)
@@ -1507,7 +1507,8 @@ Zahlen korrekt, aber 4 von 56 Vergleichsaussagen falsch; der Faktencheck markier
         for k, v in GLOSSARY.items():
             st.markdown(f"**{k}:** {v}")
         st.markdown("**Positionen:** " + ", ".join(f"{k} = {v}" for k, v in POSITIONS.items()))
-    st.caption("Quellen: EA SPORTS FC 26 Spielerdaten; StatsBomb Open Data (github.com/statsbomb/open-data).")
+    st.caption("Quellen: EA SPORTS FC 26 Spielerdaten (Spiel-Ratings, keine realen Leistungsdaten); "
+               "StatsBomb Open Data (github.com/statsbomb/open-data).")
 
     # KI-Anbindung: Modellwahl und Verbindungstest
     with st.expander("KI-Anbindung und Verbindungstest"):

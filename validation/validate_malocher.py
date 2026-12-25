@@ -3,7 +3,7 @@ Externe Validierung des Malocher-Index mit realen Event-Daten (StatsBomb Open Da
 
 Frage: Erzielen Spieler mit hohem Malocher-Index (EA SPORTS FC 26) auch in echten
 Spielen mehr Defensivaktionen? Datenbasis: StatsBomb Open Data, UEFA Euro 2024,
-Copa América 2024, 1. Bundesliga 2023/24 (frei für Forschung, Quellenangabe
+Copa América 2024, 1. Bundesliga 2023/24 (nur Leverkusen-Spiele) (frei für Forschung, Quellenangabe
 "StatsBomb" erforderlich, https://github.com/statsbomb/open-data).
 
 Vorgehen:
@@ -204,7 +204,7 @@ def main():
     lines += [f"| {n} | {r:.2f} | {p:.3g} |" for n, r, p in attr]
     lines += ["", "| Positionsgruppe | n | rho (Index vs. Score) | p |", "| --- | --- | --- | --- |"]
     lines += [f"| {g} | {n} | {r:.2f} | {p:.3g} |" for g, n, r, p in groups]
-    lines += ["", "Datenquelle: StatsBomb Open Data (UEFA Euro 2024, Copa América 2024, 1. Bundesliga 2023/24)."]
+    lines += ["", "Datenquelle: StatsBomb Open Data (UEFA Euro 2024, Copa América 2024, 1. Bundesliga 2023/24, dort nur Spiele von Bayer Leverkusen)."]
     (outdir / "summary.md").write_text("\n".join(lines), encoding="utf-8")
     print("\n".join(lines))
 

@@ -43,7 +43,7 @@ Ergebnisse in `evaluation/results/`. Modell wählbar mit `--model`.
 ## Externe Validierung (StatsBomb Open Data)
 
 `validation/validate_malocher.py` gleicht den Malocher-Index mit realen Event-Daten ab
-(UEFA Euro 2024, Copa América 2024, 1. Bundesliga 2023/24): Pressings, Tacklings,
+(UEFA Euro 2024, Copa América 2024, 1. Bundesliga 2023/24, dort nur die 34 Spiele von Bayer Leverkusen): Pressings, Tacklings,
 Balleroberungen und Interceptions je 90 Minuten, ballbesitzbereinigt.
 
 ```bash
