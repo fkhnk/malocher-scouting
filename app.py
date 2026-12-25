@@ -10,6 +10,7 @@ Secrets (Streamlit -> Settings -> Secrets):
     GEMINI_MODEL = "gemini-helium"   # optional
 """
 
+import importlib
 import io
 import html
 import re
@@ -27,6 +28,11 @@ from fpdf.enums import XPos, YPos
 from google import genai
 
 import scout_core as core
+
+# Streamlit Cloud lädt nach einem Update nur app.py neu und behält importierte Module im Speicher
+CORE_VERSION = "15.2"
+if getattr(core, "VERSION", None) != CORE_VERSION:
+    core = importlib.reload(core)
 
 st.set_page_config(page_title="Malocher Scouting", layout="wide", page_icon=":material/sports_soccer:",
                    initial_sidebar_state="collapsed")
