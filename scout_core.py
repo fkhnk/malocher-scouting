@@ -27,21 +27,86 @@ from sklearn.metrics.pairwise import cosine_similarity
 # ---------------------------------------------------------------------------
 # Konstanten
 # ---------------------------------------------------------------------------
-# Stand 12/2026 (https://ai.google.dev/gemini-api/docs/models). Das erste Modell
-# kann über das Secret GEMINI_MODEL überschrieben werden (siehe models_for()).
-DEFAULT_MODEL = "gemini-4-hydrogen"
+# Stand 25.12.2026 (https://ai.google.dev/gemini-api/docs/changelog):
+# gemini-helium ist seit 18.12.2026 allgemein verfügbar und Nachfolger von
+# gemini-4-hydrogen (gleicher Preis, kostenloses Kontingent). gemini-3.5-flash ist
+# abgekündigt und wurde durch gemini-3.6-flash ersetzt.
+# Das erste Modell kann über das Secret GEMINI_MODEL überschrieben werden (models_for()).
+DEFAULT_MODEL = "gemini-helium"
 FALLBACK_MODELS = [
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
-    "gemini-3.5-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
 ]
+MODEL_LABELS = {
+    "gemini-helium": "Gemini Helium",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3.6-flash": "Gemini 3.6 Flash",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+}
+# Abgelöste Kennungen, die noch in den Secrets stehen können -> Nachfolger
+SUCCESSORS = {
+    "gemini-4-hydrogen": "gemini-helium",
+    "gemini-3.7-flash": "gemini-3.8-flash",
+    "gemini-3.5-flash": "gemini-3.6-flash",
+}
 
 
 def models_for(preferred: Optional[str] = None) -> List[str]:
     """Bevorzugtes Modell zuerst, danach die Fallbacks ohne Duplikate."""
     order = [preferred] if preferred else []
     return order + [m for m in FALLBACK_MODELS if m not in order]
+
+
+def available_models(client) -> Optional[set]:
+    """Modelle, die der API-Schlüssel nutzen darf (None, wenn die Abfrage scheitert).
+
+    Die Modellliste verbraucht kein Kontingent für Textanfragen.
+    """
+    try:
+        return {(m.name or "").split("/")[-1] for m in client.models.list()
+                if not m.supported_actions or "generateContent" in m.supported_actions}
+    except Exception:
+        return None
+
+
+def _config(model: str, thinking: Optional[str] = None, **extra) -> Optional[dict]:
+    """Anfrage-Konfiguration. Gemini 4 und Helium denken standardmäßig auf Stufe "high";
+    für Extraktion und kurze Texte reicht eine niedrigere Stufe und antwortet schneller.
+    Ältere Modelle behalten ihre Voreinstellung (so wurden sie evaluiert)."""
+    if thinking and model.startswith(("gemini-helium", "gemini-4-")):
+        from google.genai import types
+        extra["thinking_config"] = types.ThinkingConfig(thinking_level=thinking.upper())
+    return extra or None
+
+
+def _attempts(models, thinking=None, **extra):
+    """Alle Versuche in Reihenfolge: (Modell, Konfiguration, nur_bei_400).
+
+    Lehnt ein Modell die Denkstufe ab (HTTP 400), folgt ein Versuch ohne diese Angabe.
+    """
+    for m in models:
+        with_level, plain = _config(m, thinking, **extra), _config(m, None, **extra)
+        yield m, with_level, False
+        if with_level != plain:
+            yield m, plain, True
+
+
+def friendly_error(error) -> str:
+    """Technische API-Fehler in eine verständliche Meldung übersetzen."""
+    t = str(error or "")
+    if "429" in t or "RESOURCE_EXHAUSTED" in t:
+        return ("Das kostenlose Gemini-Kontingent ist gerade ausgeschöpft. "
+                "Die Suche mit Filtern funktioniert weiterhin ohne KI.")
+    if "API key" in t or "API_KEY" in t or "401" in t or "403" in t:
+        return "Der Gemini-Schlüssel wurde nicht akzeptiert. Bitte GEMINI_API_KEY in den Secrets prüfen."
+    if "503" in t or "500" in t or "UNAVAILABLE" in t:
+        return "Gemini ist gerade überlastet. Bitte in einer Minute erneut versuchen."
+    return f"Gemini ist nicht erreichbar ({t[:160] or 'keine Antwort'})."
+
 
 SKILL_COLUMNS = ["pace", "shooting", "passing", "dribbling", "defending", "physic"]
 
@@ -215,15 +280,13 @@ def extract_query(client, query: str, use_schema: bool = True, models=None) -> d
               "model": None, "latency_s": None, "mode": "schema" if use_schema else "plain"}
     t0 = time.time()
     last_error = None
-    for model in models:
+    schema = {"response_mime_type": "application/json",
+              "response_json_schema": ScoutQuery.model_json_schema()} if use_schema else {}
+    for model, config, only_400 in _attempts(models, "low", **schema):
+        if only_400 and "400" not in str(last_error):
+            continue
         try:
-            kwargs = {"model": model, "contents": prompt}
-            if use_schema:
-                kwargs["config"] = {
-                    "response_mime_type": "application/json",
-                    "response_json_schema": ScoutQuery.model_json_schema(),
-                }
-            resp = client.models.generate_content(**kwargs)
+            resp = client.models.generate_content(model=model, contents=prompt, config=config)
             text = getattr(resp, "text", None)
             if not text:
                 last_error = "leere Antwort"
@@ -249,12 +312,14 @@ def extract_query(client, query: str, use_schema: bool = True, models=None) -> d
     return result
 
 
-def generate_text(client, prompt, models=None) -> tuple[Optional[str], Optional[str]]:
+def generate_text(client, prompt, models=None, thinking="low") -> tuple[Optional[str], Optional[str]]:
     models = models or FALLBACK_MODELS
     last_error = None
-    for model in models:
+    for model, config, only_400 in _attempts(models, thinking):
+        if only_400 and "400" not in str(last_error):
+            continue
         try:
-            resp = client.models.generate_content(model=model, contents=prompt)
+            resp = client.models.generate_content(model=model, contents=prompt, config=config)
             if getattr(resp, "text", None):
                 return resp.text, None
         except Exception as exc:
@@ -262,25 +327,34 @@ def generate_text(client, prompt, models=None) -> tuple[Optional[str], Optional[
     return None, last_error
 
 
-def stream_text(client, prompt, models=None):
-    """Generator für Streaming-Ausgabe; wechselt bei Fehlern vor dem ersten Token zum nächsten Modell."""
+def stream_text(client, prompt, models=None, thinking="low", info=None):
+    """Generator für Streaming-Ausgabe; wechselt bei Fehlern vor dem ersten Token zum nächsten Modell.
+
+    info (dict) nimmt das tatsächlich verwendete Modell bzw. den Fehler auf.
+    """
+    info = info if info is not None else {}
     models = models or FALLBACK_MODELS
     last_error = None
-    for model in models:
+    for model, config, only_400 in _attempts(models, thinking):
+        if only_400 and "400" not in str(last_error):
+            continue
         try:
             started = False
-            for chunk in client.models.generate_content_stream(model=model, contents=prompt):
+            for chunk in client.models.generate_content_stream(model=model, contents=prompt, config=config):
                 if getattr(chunk, "text", None):
                     started = True
+                    info["model"] = model
                     yield chunk.text
             if started:
                 return
         except Exception as exc:
             if started:
+                info["error"] = str(exc)
                 yield f"\n\n(Verbindung abgebrochen: {exc})"
                 return
             last_error = str(exc)
-    yield f"KI nicht erreichbar: {last_error}"
+    info["error"] = last_error or "leere Antwort"
+    yield friendly_error(last_error)
 
 
 def transcribe(client, audio_bytes: bytes, mime_type: str = "audio/wav", models=None):
@@ -355,12 +429,27 @@ def club_context(df: pd.DataFrame, club: str, positions: Optional[List[str]] = N
 # ---------------------------------------------------------------------------
 # Daten & Feature Engineering
 # ---------------------------------------------------------------------------
+# Gleichnamige Ligen verschiedener Länder (z. B. Bundesliga Deutschland/Österreich)
+LEAGUE_COUNTRY = {80: "Österreich", 332: "Ukraine", 335: "Chile", 2019: "Venezuela", 4: "Belgien",
+                  350: "Saudi-Arabien", 2013: "VAE", 2018: "Ecuador", 63: "Griechenland", 189: "Schweiz",
+                  2012: "China", 2149: "Indien"}
+
+
+def _unique_leagues(df: pd.DataFrame) -> pd.Series:
+    """Ergänzt das Land, wenn mehrere Ligen denselben Namen tragen."""
+    ids = df.groupby("league_name")["league_id"].nunique()
+    dup = df["league_name"].isin(ids[ids > 1].index)
+    suffix = df["league_id"].map(LEAGUE_COUNTRY)
+    return df["league_name"].where(~(dup & suffix.notna()), df["league_name"] + " (" + suffix.fillna("") + ")")
+
+
 def load_data(path: str = "FC26_20250921.csv") -> pd.DataFrame:
     df = pd.read_csv(path, low_memory=False)
     num_cols = ["age", "overall", "potential", "value_eur", *SKILL_COLUMNS, *GK_COLUMNS, *MALOCHER_WEIGHTS]
     for col in num_cols:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["long_name"] = df["long_name"].fillna(df["short_name"])
+    df["league_name"] = _unique_leagues(df)
     df["pos_list"] = df["player_positions"].astype(str).str.split(",").apply(
         lambda xs: [x.strip() for x in xs]
     )
@@ -634,6 +723,35 @@ def percentile(df_ref: pd.DataFrame, col: str, value: float) -> float:
     if s.empty:
         return np.nan
     return float((s < value).mean() * 100)
+
+
+def percentile_profile(row: pd.Series, df: pd.DataFrame) -> pd.DataFrame:
+    """Perzentile der Hauptattribute gegenüber allen Spielern auf derselben Hauptposition."""
+    ref = df[df["main_pos"] == row["main_pos"]]
+    cols = ({"goalkeeping_diving": "Hechten", "goalkeeping_handling": "Fangsicherheit",
+             "goalkeeping_kicking": "Abschlag", "goalkeeping_positioning": "Stellungsspiel",
+             "goalkeeping_reflexes": "Reflexe"} if row["is_gk"]
+            else {**SKILL_MAP, "malocher_index": "Malocher-Index"})
+    return pd.DataFrame([{"label": lab, "value": float(row[c]), "pct": percentile(ref, c, row[c])}
+                         for c, lab in cols.items() if pd.notna(row[c])])
+
+
+def similar_players(df: pd.DataFrame, row: pd.Series, n: int = 4,
+                    max_value: Optional[float] = None) -> pd.DataFrame:
+    """Ähnlichste Spieler mit gemeinsamer Position (Cosine Similarity auf z-Werten wie im Ranking)."""
+    cols = [f"{c}_z" for c in (GK_COLUMNS if row["is_gk"] else SKILL_COLUMNS)]
+    pool = df[(df["is_gk"] == row["is_gk"]) & df["has_value"] & (df["player_id"] != row["player_id"])
+              & (df["overall"] >= row["overall"] - 6)]
+    pool = pool[pool["pos_list"].apply(lambda ps: row["main_pos"] in ps)]
+    if max_value is not None:
+        pool = pool[pool["value_eur"] <= max_value]
+    if pool.empty:
+        return pool
+    pool = pool.copy()
+    cos = cosine_similarity(pool[cols].fillna(0).to_numpy(),
+                            row[cols].astype(float).fillna(0).to_numpy().reshape(1, -1)).flatten()
+    pool["similarity_%"] = np.round((cos + 1) / 2 * 100, 1)
+    return pool.sort_values(["similarity_%", "overall"], ascending=False).head(n)
 
 
 def player_badges(row: pd.Series, df: pd.DataFrame, scope: str = "position") -> List[str]:

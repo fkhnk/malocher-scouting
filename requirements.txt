@@ -1,9 +1,9 @@
-streamlit>=1.68
+streamlit==1.69.0
 pandas
 numpy
 scikit-learn
 matplotlib
-google-genai>=1.0
+google-genai>=3.12
 fpdf2
 pydantic>=2
 tabulate

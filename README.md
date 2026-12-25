@@ -26,7 +26,8 @@ keine realen Event- oder Trackingdaten.
 pip install -r requirements.txt
 # .streamlit/secrets.toml:
 #   GEMINI_API_KEY = "..."
-#   GEMINI_MODEL = "gemini-4-hydrogen"   # optional; Fallbacks: gemini-3.8-flash, gemini-3.5-flash-lite
+#   GEMINI_MODEL = "gemini-helium"   # optional; Fallbacks: gemini-4-hydrogen, gemini-3.8-flash,
+#                                      gemini-3.6-flash, gemini-3.5-flash-lite
 streamlit run app.py
 ```
 
@@ -80,3 +81,17 @@ Eigenes Theme in Königsblau (`.streamlit/config.toml`), Schrift Inter (selbst g
 SIL Open Font License, siehe `LICENSE-Inter.txt`), Kartenlayout, einheitliche und auf Farbfehlsichtigkeit
 geprüfte Diagrammfarben. Kennzahlen und Spielerkarten brechen auf schmalen Bildschirmen um.
 Funktionen und Berechnungen sind gegenüber v13 unverändert.
+
+### Dark Mode, Filterleiste, neue Startseiten (v15)
+
+- Heller und dunkler Modus (`[theme.light]`, `[theme.dark]` in `.streamlit/config.toml`), umschaltbar oben rechts,
+  Diagramme passen sich an.
+- Filter stehen direkt unter dem Suchfeld statt in der Seitenleiste. Werte aus der Anfrage werden übernommen und
+  lassen sich danach ändern; ohne Text läuft die Suche nur mit Filtern und ohne KI.
+- Standardmodell `gemini-helium` (seit 18.12.2026, Nachfolger von `gemini-4-hydrogen`). Ein Secret mit
+  `gemini-4-hydrogen` wird automatisch umgestellt. Für Gemini 4 und Helium ist die Denkstufe gesetzt (Extraktion und
+  Chat `low`, Bericht `medium`). Verbindungstest unter „Methodik & Glossar“.
+- Die Evaluation wurde mit `gemini-3.5-flash-lite` durchgeführt und nicht mit dem neuen Standardmodell wiederholt.
+- Steckbrief mit Positionsvergleich und ähnlichen Spielern, Chat mit Fragevorschlägen und Datenkontext, eigene Shortlist-Seite.
+- Gleichnamige Ligen (z. B. Bundesliga in Deutschland und Österreich) werden getrennt; vorher filterte „Bundesliga“ beide.
+  Dadurch ändern sich Liga-Perzentile, nicht der Scouting-Score.
