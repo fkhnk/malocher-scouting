@@ -98,13 +98,16 @@ def _attempts(models, thinking=None, **extra):
 def friendly_error(error) -> str:
     """Technische API-Fehler in eine verständliche Meldung übersetzen."""
     t = str(error or "")
-    if "429" in t or "RESOURCE_EXHAUSTED" in t:
+    code = (re.match(r"\s*(\d{3})\b", t) or [None, ""])[1]
+    if code == "429" or "RESOURCE_EXHAUSTED" in t:
         return ("Das kostenlose Gemini-Kontingent ist gerade ausgeschöpft. "
                 "Die Suche mit Filtern funktioniert weiterhin ohne KI.")
-    if "API key" in t or "API_KEY" in t or "401" in t or "403" in t:
+    if code in ("401", "403") or "API key" in t:
         return "Der Gemini-Schlüssel wurde nicht akzeptiert. Bitte GEMINI_API_KEY in den Secrets prüfen."
-    if "503" in t or "500" in t or "UNAVAILABLE" in t:
-        return "Gemini ist gerade überlastet. Bitte in einer Minute erneut versuchen."
+    if code in ("500", "503", "504"):
+        return f"Gemini ist gerade überlastet (Fehler {code}). Bitte in einer Minute erneut versuchen."
+    if "timed out" in t.lower() or "timeout" in t.lower():
+        return "Gemini hat nicht rechtzeitig geantwortet. Bitte erneut versuchen."
     return f"Gemini ist nicht erreichbar ({t[:160] or 'keine Antwort'})."
 
 
@@ -265,7 +268,8 @@ def _strip_fences(text: str) -> str:
     return text.strip().replace("```json", "").replace("```", "").strip()
 
 
-def extract_query(client, query: str, use_schema: bool = True, models=None) -> dict:
+def extract_query(client, query: str, use_schema: bool = True, models=None,
+                  timeout_s: Optional[float] = None) -> dict:
     """
     Extrahiert Suchparameter. Liefert ein Dict mit:
     query (ScoutQuery|None), raw (str), valid (bool), error (str|None),
@@ -282,6 +286,8 @@ def extract_query(client, query: str, use_schema: bool = True, models=None) -> d
     last_error = None
     schema = {"response_mime_type": "application/json",
               "response_json_schema": ScoutQuery.model_json_schema()} if use_schema else {}
+    if timeout_s:  # hängt ein Modell, übernimmt nach dieser Zeit das nächste
+        schema["http_options"] = {"timeout": int(timeout_s * 1000)}
     for model, config, only_400 in _attempts(models, "low", **schema):
         if only_400 and "400" not in str(last_error):
             continue

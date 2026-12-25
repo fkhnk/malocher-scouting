@@ -53,6 +53,7 @@ st.markdown("""
 <style>
 header[data-testid="stHeader"] {background: transparent;}
 div[data-testid="stDecoration"] {display: none;}
+div[data-testid="stStatusWidget"] {margin-right: 6.8rem;}
 .block-container {padding-top: 1.6rem; padding-bottom: 3rem; max-width: 1240px;}
 h1, h2, h3, h4 {color: var(--ms-navy); letter-spacing: -0.015em;}
 h2 {font-size: 1.45rem !important;} h3 {font-size: 1.2rem !important;}
@@ -248,7 +249,7 @@ if not GEMINI_API_KEY:
 
 @st.cache_resource
 def get_client(key):
-    return genai.Client(api_key=key)
+    return genai.Client(api_key=key, http_options={"timeout": 60_000})
 
 
 client = get_client(GEMINI_API_KEY)
@@ -311,7 +312,7 @@ name_by_id, plain_names, league_list = name_index(df)
 
 @st.cache_data(show_spinner=False, ttl=6 * 3600)
 def cached_extract(prompt: str, models: tuple) -> dict:
-    res = core.extract_query(client, prompt, use_schema=True, models=list(models))
+    res = core.extract_query(client, prompt, use_schema=True, models=list(models), timeout_s=12)
     if res["raw"] is None:  # Ausfälle nicht zwischenspeichern
         raise RuntimeError(res["error"] or "leere Antwort")
     res["query"] = res["query"].model_dump() if res["query"] is not None else None
@@ -1517,7 +1518,8 @@ Zahlen korrekt, aber 4 von 56 Vergleichsaussagen falsch; der Faktencheck markier
             rows = []
             with st.spinner("Modelle werden getestet ..."):
                 for m in MODELS:
-                    res = core.extract_query(client, "Junger Sechser unter 5 Mio. Euro für den VfL Bochum", models=[m])
+                    res = core.extract_query(client, "Junger Sechser unter 5 Mio. Euro für den VfL Bochum", models=[m],
+                                             timeout_s=12)
                     ok = (res["valid"] and res["query"].positions == ["CDM"]
                           and res["query"].max_value_eur == 5_000_000)
                     rows.append({"Modell": model_label(m), "Kennung": m,
